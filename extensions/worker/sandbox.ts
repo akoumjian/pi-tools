@@ -121,27 +121,33 @@ export async function createWorkerSandboxAsync(sbxPath: string, reference: Worke
   const listIdentity = parseObservedSandboxList(listedJson.stdout, reference.sandboxName);
   if (inspectIdentity.id && listIdentity.id && inspectIdentity.id !== listIdentity.id) throw new Error("Sandbox inspect/list ID evidence disagrees.");
   const observedSandboxId = inspectIdentity.id ?? listIdentity.id;
-  const runtimeRootScript = String.raw`set -eu
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  const startupScript = String.raw`set -eu
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 unset BASH_ENV ENV
 root=$1
+workspace=$2
 test "$(id -u)" = 0
 test "$root" = /run/pi-worker
+test -d "$workspace"
 rm -rf "$root"
 mkdir -p "$root"
 chown 1000:1000 "$root"
 chmod 0700 "$root"
 test "$(stat -c '%u:%g:%a' "$root")" = 1000:1000:700
-printf 'PI_WORKER_RUNTIME_ROOT_V1\n'`;
-  const runtimeRoot = await execFileAsync(sbxPath, ["exec", "--user", "root", reference.sandboxName, "/usr/bin/env", "-u", "BASH_ENV", "-u", "ENV", "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "/bin/sh", "-ceu", runtimeRootScript, "pi-worker-runtime-root", path.posix.dirname(reference.codingAgentDir)], { encoding: "utf8", maxBuffer: 64 * 1024, timeout: 10_000 });
-  if (runtimeRoot.stdout !== "PI_WORKER_RUNTIME_ROOT_V1\n") throw new Error("Sandbox private runtime root setup returned unexpected output.");
+printf 'PI_WORKER_RUNTIME_ROOT_V1\n'
+/usr/local/bin/node -e 'console.log("platform=" + process.platform + "/" + (process.arch === "x64" ? "amd64" : process.arch))'
+cpu=$(getconf _NPROCESSORS_ONLN)
+memoryKb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
+runtime=$(cat /opt/pi-worker/runtime-provenance.json)
+resource=$(cat /opt/pi-worker/resource-manifest.sha256)
+printf 'cpu=%s\nmemoryBytes=%s\nruntime=%s\nresource=%s\n' "$cpu" "$((memoryKb*1024))" "$runtime" "$resource"`;
+  const observed = await runSandboxStartupAttestation(sbxPath, reference.sandboxName, startupScript, path.posix.dirname(reference.codingAgentDir), reference.workspaceRoot);
+  if (!observed.stdout.startsWith("PI_WORKER_RUNTIME_ROOT_V1\n")) throw new Error(`Sandbox private runtime root setup returned unexpected output: ${boundedDiagnostic(observed.stdout)}.`);
   const reviewOverlay = reference.reviewOverlay ? await createReviewWorkspaceOverlayAsync(sbxPath, reference.sandboxName, reference.reviewOverlay) : undefined;
-  const resourceScript = "node -e 'console.log(\"platform=\" + process.platform + \"/\" + (process.arch === \"x64\" ? \"amd64\" : process.arch))'; cpu=$(getconf _NPROCESSORS_ONLN); memoryKb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo); runtime=$(cat /opt/pi-worker/runtime-provenance.json); resource=$(cat /opt/pi-worker/resource-manifest.sha256); printf 'cpu=%s\\nmemoryBytes=%s\\nruntime=%s\\nresource=%s\\n' \"$cpu\" \"$((memoryKb*1024))\" \"$runtime\" \"$resource\"";
-  const observed = await execFileAsync(sbxPath, ["exec", "--workdir", reference.workingDirectory, reference.sandboxName, "/bin/sh", "-c", resourceScript], { encoding: "utf8", maxBuffer: 64 * 1024, timeout: 10_000 });
   const cpu = observed.stdout.match(/^cpu=(\d+)$/m)?.[1]; const memory = observed.stdout.match(/^memoryBytes=(\d+)$/m)?.[1]; const resource = observed.stdout.match(/^resource=([a-f0-9]{64})$/m)?.[1]; const runtimeText = observed.stdout.match(/^runtime=(\{.*\})$/m)?.[1];
   const observedPlatform = observed.stdout.match(/^platform=(\S+)$/m)?.[1];
-  if (observedPlatform !== expectedPlatform) throw new Error(`Sandbox native platform mismatch: expected ${expectedPlatform}, received ${observedPlatform ?? "no platform evidence"}.`);
+  if (observedPlatform !== expectedPlatform) throw new Error(`Sandbox native platform mismatch: expected ${expectedPlatform}, received ${observedPlatform ?? "no platform evidence"}. Attestation stdout: ${boundedDiagnostic(observed.stdout)}.`);
   const observedCpu = Number(cpu); const observedMemoryBytes = Number(memory);
   if (!cpu || !memory || !Number.isSafeInteger(observedCpu) || !Number.isSafeInteger(observedMemoryBytes) || resource !== reference.resourceManifestSha256 || !runtimeText) throw new Error("Sandbox did not report its exact approved resources and effective allocation.");
   if (observedCpu !== resources.cpus || observedMemoryBytes < minimumEffectiveMemoryBytes || observedMemoryBytes > memoryLimitBytes) throw new Error(`Sandbox effective allocation violates the requested ${resources.cpus}-CPU/${memoryLimit} limit.`);
@@ -150,7 +156,7 @@ printf 'PI_WORKER_RUNTIME_ROOT_V1\n'`;
   const observedRuntimeSha256 = createHash("sha256").update(runtimeText).digest("hex");
   if (observedRuntimeSha256 !== reference.runtimeProvenanceSha256) throw new Error("Sandbox immutable runtime provenance digest does not match the approved release.");
   const canonicalInspect = `${canonicalJson(parseSbxJson(inspected.stdout, "inspect"))}\n`;
-  const evidence = `${JSON.stringify(args)}\n${version.stdout}\n${version.stderr}\n${stdout}\n${stderr}\n${canonicalInspect}${inspected.stderr}\n${listedJson.stdout}\n${listedJson.stderr}\n${runtimeRoot.stdout}\n${runtimeRoot.stderr}\n${observed.stdout}\n${observed.stderr}`;
+  const evidence = `${JSON.stringify(args)}\n${version.stdout}\n${version.stderr}\n${stdout}\n${stderr}\n${canonicalInspect}${inspected.stderr}\n${listedJson.stdout}\n${listedJson.stderr}\n${observed.stdout}\n${observed.stderr}`;
   return { ...reference, ...(reviewOverlay ? { reviewOverlay } : {}), createEvidenceSha256: createHash("sha256").update(evidence).digest("hex"), inspectEvidenceSha256: createHash("sha256").update(canonicalInspect).digest("hex"), sbxVersionEvidenceSha256: createHash("sha256").update(version.stdout).digest("hex"), observedCpu, observedMemoryBytes, ...(observedSandboxId ? { observedSandboxId } : {}), observedRuntimeSha256 };
 }
 
@@ -215,6 +221,20 @@ function verifyReviewWorkspaceHostOwnership(workspaceRoot: string, ownership: Wo
   }
   const last = statSync(exactRoot);
   if (Number(last.dev) !== ownership.device || Number(last.ino) !== ownership.inode || Number(last.uid) !== ownership.uid || Number(last.gid) !== ownership.gid) throw new Error("reviewer workspace root identity or owner changed during verification");
+}
+
+async function runSandboxStartupAttestation(sbxPath: string, sandboxName: string, script: string, runtimeRoot: string, workspaceRoot: string) {
+  try {
+    return await execFileAsync(sbxPath, ["exec", "--user", "root", sandboxName, "/usr/bin/env", "-u", "BASH_ENV", "-u", "ENV", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "/bin/sh", "-ceu", script, "pi-worker-startup-attestation", runtimeRoot, workspaceRoot], { encoding: "utf8", maxBuffer: 64 * 1024, timeout: 10_000 });
+  } catch (error) {
+    const failure = error as { code?: unknown; signal?: unknown; killed?: unknown; stdout?: unknown; stderr?: unknown };
+    throw new Error(`Sandbox startup attestation failed: exit=${String(failure.code ?? "unknown")}, signal=${String(failure.signal ?? "none")}, killed=${String(failure.killed ?? false)}, stdout=${boundedDiagnostic(failure.stdout)}, stderr=${boundedDiagnostic(failure.stderr)}.`);
+  }
+}
+
+function boundedDiagnostic(value: unknown): string {
+  const text = value === undefined || value === null ? "" : String(value);
+  return JSON.stringify(text.length <= 4_096 ? text : `${text.slice(0, 4_093)}...`);
 }
 
 export function resolveSbxPath(): string { return resolveExecutable("sbx"); }

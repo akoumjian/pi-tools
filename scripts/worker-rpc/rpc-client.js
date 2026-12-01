@@ -116,6 +116,22 @@ export class RpcClient {
     async stop() { return this.stopWithEscalation(true); }
     /** Close RPC stdin and wait without ever signalling the child; an outer containment owner may escalate its exact boundary. */
     async closeInputAndWait() { return this.stopWithEscalation(false); }
+    /**
+     * Terminate only the local RPC transport after its outer containment owner has
+     * already stopped the exact Sandbox boundary.
+     */
+    async terminateProcessAfterContainment() {
+        const childProcess = this.process;
+        if (!childProcess || childProcess.exitCode !== null || childProcess.signalCode !== null)
+            return;
+        this.signalProcess(childProcess, "SIGTERM");
+        if (!(await this.waitForProcessExit(childProcess, 2000))) {
+            this.signalProcess(childProcess, "SIGKILL");
+            if (!(await this.waitForProcessExit(childProcess, 1000)))
+                throw new Error("RPC transport process remained after post-containment SIGKILL");
+        }
+        await this.stopPromise;
+    }
     async stopWithEscalation(signalEscalation) {
         if (this.stopPromise) return this.stopPromise;
         const childProcess = this.process; if (!childProcess) return;

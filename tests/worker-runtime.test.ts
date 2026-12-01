@@ -342,6 +342,25 @@ test("Beads design continuation rejects missing, malformed, and stale full-desig
   });
 });
 
+test("remote shutdown state is best-effort after host transport closure", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "pi-worker-remote-shutdown-")); const asyncRoot = path.join(root, "async-shell"); await mkdir(asyncRoot, { recursive: true });
+  const values: Record<string, string> = { PI_WORKER_HOST_RPC: "1", PI_WORKER_ID: "worker_20260101000000_dddddddd", PI_WORKER_RUN_ID: "run_20260101000000_dddddddd", PI_WORKER_ROLE: "work", PI_WORKER_WORKSPACE_ROOT: root, PI_WORKER_ASYNC_JOB_ROOT: asyncRoot };
+  const previous = new Map(Object.keys(values).map((key) => [key, process.env[key]])); Object.assign(process.env, values);
+  const handlers = new Map<string, Function[]>(); const states: Array<{ agentPhase?: string }> = [];
+  const api = {
+    registerTool() {}, registerCommand() {}, registerMessageRenderer() {}, sendMessage() {}, on(name: string, handler: Function) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); },
+    async requestHost(service: string, payload: unknown): Promise<unknown> { assert.equal(service, "worker_runtime_state"); states.push(payload as { agentPhase?: string }); throw new Error("host transport already closed"); }
+  } as unknown as ExtensionAPI;
+  try {
+    workerRuntimeExtension(api);
+    await assert.doesNotReject(() => handlers.get("session_shutdown")![0]!({}));
+    assert.equal(states.length, 1); assert.equal(states[0]?.agentPhase, "shutting_down");
+  } finally {
+    for (const [key, value] of previous) value === undefined ? delete process.env[key] : process.env[key] = value;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("remote result submission does not retry host commit when pre-admission runtime-state publication fails", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "pi-worker-remote-admission-"));
   const asyncRoot = path.join(root, "async-shell"); await mkdir(asyncRoot, { recursive: true });

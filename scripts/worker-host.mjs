@@ -130,9 +130,16 @@ async function stopBoundedly() {
   const graceful = stop();
   const first = await boundedSettlement(graceful, 5_000);
   if (first.done && first.error === undefined) return;
-  try { await execFileAsync(config.sbxPath, ["stop", config.sandbox.sandboxName], { encoding: "utf8", maxBuffer: 1024 * 1024, timeout: 5_000 }); } catch {}
+  let sandboxStopError;
+  try {
+    await execFileAsync(config.sbxPath, ["stop", config.sandbox.sandboxName], { encoding: "utf8", maxBuffer: 1024 * 1024, timeout: 5_000 });
+    await client.terminateProcessAfterContainment();
+  } catch (error) { sandboxStopError = error; }
   const hard = await boundedSettlement(graceful, 5_000);
-  if (!hard.done) throw new Error(`Worker RPC did not exit after exact Sandbox stop for ${config.sandbox.sandboxName}.`);
+  if (!hard.done) {
+    const stopDetail = sandboxStopError instanceof Error ? ` Sandbox stop/transport termination failed: ${sandboxStopError.message}` : "";
+    throw new Error(`Worker RPC did not exit after exact Sandbox stop for ${config.sandbox.sandboxName}.${stopDetail}`);
+  }
   if (hard.error !== undefined) throw hard.error;
 }
 function boundedSettlement(promise, milliseconds) {

@@ -18,9 +18,14 @@ const overlay = manifest.sandbox.reviewOverlay;
 const command = overlay === undefined ? ordinaryWorkerLaunchCommand(guest) : reviewOverlayLaunchCommand(overlay, guest);
 const execArgs = ["exec", "--user", "root", "--workdir", manifest.sandbox.workingDirectory, manifest.sandbox.sandboxName, ...command];
 const child = spawn(manifest.sbxPath, execArgs, { stdio: ["inherit", "inherit", "inherit"] });
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
-child.once("error", (error) => { console.error(`Worker Sandbox exec failed: ${error.message}`); process.exitCode = 1; });
-child.once("exit", (code, signal) => { process.exitCode = signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15, SIGKILL: 9 }[signal] ?? 1) : code ?? 1; });
+let stopTimer;
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {
+  if (stopTimer !== undefined) return;
+  child.kill(signal);
+  stopTimer = setTimeout(() => child.kill("SIGKILL"), 1_000);
+});
+child.once("error", (error) => { if (stopTimer !== undefined) clearTimeout(stopTimer); console.error(`Worker Sandbox exec failed: ${error.message}`); process.exitCode = 1; });
+child.once("exit", (code, signal) => { if (stopTimer !== undefined) clearTimeout(stopTimer); process.exitCode = signal ? 128 + ({ SIGHUP: 1, SIGINT: 2, SIGTERM: 15, SIGKILL: 9 }[signal] ?? 1) : code ?? 1; });
 
 function ordinaryWorkerLaunchCommand(guest) {
   const script = String.raw`set -eu

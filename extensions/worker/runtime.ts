@@ -54,7 +54,12 @@ export default function workerRuntimeExtension(api: ExtensionAPI): void {
     });
     api.on("agent_start", async () => { agentPhase = "active"; await sendRuntimeState(); });
     api.on("agent_end", async () => { agentPhase = "idle"; await sendRuntimeState(); });
-    api.on("session_shutdown", async () => { agentPhase = "shutting_down"; await sendRuntimeState(); unsubscribeAsyncActivity(); });
+    api.on("session_shutdown", async () => {
+      agentPhase = "shutting_down";
+      try { await sendRuntimeState(); }
+      catch { /* Pi may close the host transport before extension shutdown; process exit remains authoritative. */ }
+      finally { unsubscribeAsyncActivity(); }
+    });
   }
   if (remoteHost) api.on("tool_call", (event) => admissionState === "open" || event.toolName === "worker_result_submit" ? undefined : ({ block: true, reason: "Worker run is sealed during or after result admission." }));
   const cacheLineage = createWorkerCacheLineageRuntime(readCacheLineageEnvironment());

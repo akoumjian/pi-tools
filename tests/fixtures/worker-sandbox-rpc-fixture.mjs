@@ -4,7 +4,7 @@ import { appendFileSync } from "node:fs";
 
 const identity = JSON.parse(process.env.FAKE_WORKER_IDENTITY); const scenario = process.env.FAKE_SCENARIO ?? "default"; const trace = (value) => { if (process.env.FAKE_TRACE) appendFileSync(process.env.FAKE_TRACE, `${value}\n`); }; trace("started");
 let sequence = 0; let promptStarted = false; let promptCount = 0; let phase = "hello"; let requestIndex = 0;
-if (scenario === "ignore-eof") setInterval(() => {}, 1_000);
+if (scenario.startsWith("ignore-eof")) setInterval(() => {}, 1_000);
 for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => { trace(`signal:${signal}`); process.exit(90); });
 const send = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const host = (id, service, payload) => send({ type: "extension_host_request", id, service, payload });
@@ -33,7 +33,7 @@ lines.on("line", (line) => {
     if (phase === "ordering-extra-state") { if (value.success) return fail("state extra field accepted", value); trace("checked:state-additional-field-rejected"); phase = "ordering-state"; orderingState = state("submitting"); host("50000000-0000-4000-8000-000000000006", "worker_runtime_state", orderingState); return; }
     if (phase === "ordering-state") { if (!value.success) return fail("ordering state", value); phase = "ordering-state-replay"; host("50000000-0000-4000-8000-000000000007", "worker_runtime_state", orderingState); return; }
     if (phase === "ordering-state-replay") { if (value.success) return fail("state replay accepted", value); trace("checked:state-sequence-replay-rejected"); phase = "ready"; send({ type: "rpc_ready" }); return; }
-    if (phase === "hello") { if (!value.success) return fail("hello", value); if (scenario !== "default") { phase = "special-state"; host("00000000-0000-4000-8000-000000000002", "worker_runtime_state", state(scenario.startsWith("outcome-") || scenario === "ignore-eof" || scenario === "cancel-result" ? "submitting" : "open")); } else { phase = "beads"; nextRequest(); } return; }
+    if (phase === "hello") { if (!value.success) return fail("hello", value); if (scenario !== "default") { phase = "special-state"; host("00000000-0000-4000-8000-000000000002", "worker_runtime_state", state(scenario.startsWith("outcome-") || scenario.startsWith("ignore-eof") || scenario === "cancel-result" ? "submitting" : "open")); } else { phase = "beads"; nextRequest(); } return; }
     if (phase === "special-state") { if (!value.success) return fail("special state", value); phase = "ready"; send({ type: "rpc_ready" }); return; }
     if (phase === "review-repair-submitting") { if (!value.success) return fail("review repair submitting state", value); phase = "review-repair-result"; host("80000000-0000-4000-8000-000000000002", "worker_result_submit", acceptedResult()); return; }
     if (phase === "review-repair-result") { if (!value.success) return fail("review repair result", value); phase = "review-repair-accepted"; host("80000000-0000-4000-8000-000000000003", "worker_runtime_state", state("accepted")); return; }
