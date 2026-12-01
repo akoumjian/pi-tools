@@ -47,7 +47,7 @@ export type WorkerSandboxReference = {
   workspaceRoot: string; workspaceDevice?: number; workspaceInode?: number; workspaceOwnerUid?: number; workspaceOwnerGid?: number; workingDirectory: string; codeRoot: string; mounts: WorkerSandboxMount[]; reviewOverlay?: ReviewWorkspaceOverlay; piCli: string; rpcLauncher: string; codingAgentDir: string;
   stagedLockSha256: string; resourceManifestSha256: string; runtimeProvenanceSha256: string; extensionPaths: string[]; searxngUrl: string; revisions: WorkerSandboxRelease["revisions"];
   requestedCpu?: number; requestedMemoryGiB?: number;
-  createEvidenceSha256?: string; inspectEvidenceSha256?: string; sbxVersionEvidenceSha256?: string; observedCpu?: number; observedMemoryBytes?: number; observedSandboxId?: string; observedRuntimeSha256?: string;
+  createEvidenceSha256?: string; inspectEvidenceSha256?: string; sbxVersionEvidenceSha256?: string; startupAttestationAttempts?: 1 | 2 | 3; startupAttestationRecoverySha256?: string; observedCpu?: number; observedMemoryBytes?: number; observedSandboxId?: string; observedRuntimeSha256?: string;
 };
 
 export function readApprovedWorkerSandboxRelease(): WorkerSandboxRelease {
@@ -135,19 +135,20 @@ mkdir -p "$root"
 chown 1000:1000 "$root"
 chmod 0700 "$root"
 test "$(stat -c '%u:%g:%a' "$root")" = 1000:1000:700
-printf 'PI_WORKER_RUNTIME_ROOT_V1\n'
 /usr/local/bin/node -e 'console.log("platform=" + process.platform + "/" + (process.arch === "x64" ? "amd64" : process.arch))'
 cpu=$(getconf _NPROCESSORS_ONLN)
 memoryKb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo)
 runtime=$(cat /opt/pi-worker/runtime-provenance.json)
 resource=$(cat /opt/pi-worker/resource-manifest.sha256)
-printf 'cpu=%s\nmemoryBytes=%s\nruntime=%s\nresource=%s\n' "$cpu" "$((memoryKb*1024))" "$runtime" "$resource"`;
-  const observed = await runSandboxStartupAttestation(sbxPath, reference.sandboxName, startupScript, path.posix.dirname(reference.codingAgentDir), reference.workspaceRoot);
-  if (!observed.stdout.startsWith("PI_WORKER_RUNTIME_ROOT_V1\n")) throw new Error(`Sandbox private runtime root setup returned unexpected output: ${boundedDiagnostic(observed.stdout)}.`);
+printf 'cpu=%s\nmemoryBytes=%s\nruntime=%s\nresource=%s\n' "$cpu" "$((memoryKb*1024))" "$runtime" "$resource"
+printf 'PI_WORKER_RUNTIME_ROOT_V1\n'`;
+  const startup = await runSandboxStartupAttestation(sbxPath, reference.sandboxName, startupScript, path.posix.dirname(reference.codingAgentDir), reference.workspaceRoot);
+  const observed = startup.observed;
+  if (!isCompleteStartupAttestation(observed.stdout)) throw new Error(`Sandbox startup attestation invariant failed after its bounded attempt set: ${startup.evidence}.`);
   const reviewOverlay = reference.reviewOverlay ? await createReviewWorkspaceOverlayAsync(sbxPath, reference.sandboxName, reference.reviewOverlay) : undefined;
   const cpu = observed.stdout.match(/^cpu=(\d+)$/m)?.[1]; const memory = observed.stdout.match(/^memoryBytes=(\d+)$/m)?.[1]; const resource = observed.stdout.match(/^resource=([a-f0-9]{64})$/m)?.[1]; const runtimeText = observed.stdout.match(/^runtime=(\{.*\})$/m)?.[1];
   const observedPlatform = observed.stdout.match(/^platform=(\S+)$/m)?.[1];
-  if (observedPlatform !== expectedPlatform) throw new Error(`Sandbox native platform mismatch: expected ${expectedPlatform}, received ${observedPlatform ?? "no platform evidence"}. Attestation stdout: ${boundedDiagnostic(observed.stdout)}.`);
+  if (observedPlatform !== expectedPlatform) throw new Error(`Sandbox native platform mismatch: expected ${expectedPlatform}, received ${observedPlatform ?? "no platform evidence"}. Attestation stdout=${boundedDiagnostic(observed.stdout)}, stderr=${boundedDiagnostic(observed.stderr)}.`);
   const observedCpu = Number(cpu); const observedMemoryBytes = Number(memory);
   if (!cpu || !memory || !Number.isSafeInteger(observedCpu) || !Number.isSafeInteger(observedMemoryBytes) || resource !== reference.resourceManifestSha256 || !runtimeText) throw new Error("Sandbox did not report its exact approved resources and effective allocation.");
   if (observedCpu !== resources.cpus || observedMemoryBytes < minimumEffectiveMemoryBytes || observedMemoryBytes > memoryLimitBytes) throw new Error(`Sandbox effective allocation violates the requested ${resources.cpus}-CPU/${memoryLimit} limit.`);
@@ -156,8 +157,8 @@ printf 'cpu=%s\nmemoryBytes=%s\nruntime=%s\nresource=%s\n' "$cpu" "$((memoryKb*1
   const observedRuntimeSha256 = createHash("sha256").update(runtimeText).digest("hex");
   if (observedRuntimeSha256 !== reference.runtimeProvenanceSha256) throw new Error("Sandbox immutable runtime provenance digest does not match the approved release.");
   const canonicalInspect = `${canonicalJson(parseSbxJson(inspected.stdout, "inspect"))}\n`;
-  const evidence = `${JSON.stringify(args)}\n${version.stdout}\n${version.stderr}\n${stdout}\n${stderr}\n${canonicalInspect}${inspected.stderr}\n${listedJson.stdout}\n${listedJson.stderr}\n${observed.stdout}\n${observed.stderr}`;
-  return { ...reference, ...(reviewOverlay ? { reviewOverlay } : {}), createEvidenceSha256: createHash("sha256").update(evidence).digest("hex"), inspectEvidenceSha256: createHash("sha256").update(canonicalInspect).digest("hex"), sbxVersionEvidenceSha256: createHash("sha256").update(version.stdout).digest("hex"), observedCpu, observedMemoryBytes, ...(observedSandboxId ? { observedSandboxId } : {}), observedRuntimeSha256 };
+  const evidence = `${JSON.stringify(args)}\n${version.stdout}\n${version.stderr}\n${stdout}\n${stderr}\n${canonicalInspect}${inspected.stderr}\n${listedJson.stdout}\n${listedJson.stderr}\n${startup.evidence}\n${observed.stdout}\n${observed.stderr}`;
+  return { ...reference, ...(reviewOverlay ? { reviewOverlay } : {}), createEvidenceSha256: createHash("sha256").update(evidence).digest("hex"), inspectEvidenceSha256: createHash("sha256").update(canonicalInspect).digest("hex"), sbxVersionEvidenceSha256: createHash("sha256").update(version.stdout).digest("hex"), startupAttestationAttempts: startup.attempts, ...(startup.attempts > 1 ? { startupAttestationRecoverySha256: createHash("sha256").update(startup.evidence).digest("hex") } : {}), observedCpu, observedMemoryBytes, ...(observedSandboxId ? { observedSandboxId } : {}), observedRuntimeSha256 };
 }
 
 export async function settleWorkerSandboxAsync(sbxPath: string, reference: WorkerSandboxReference): Promise<void> {
@@ -224,12 +225,34 @@ function verifyReviewWorkspaceHostOwnership(workspaceRoot: string, ownership: Wo
 }
 
 async function runSandboxStartupAttestation(sbxPath: string, sandboxName: string, script: string, runtimeRoot: string, workspaceRoot: string) {
-  try {
-    return await execFileAsync(sbxPath, ["exec", "--user", "root", sandboxName, "/usr/bin/env", "-u", "BASH_ENV", "-u", "ENV", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "/bin/sh", "-ceu", script, "pi-worker-startup-attestation", runtimeRoot, workspaceRoot], { encoding: "utf8", maxBuffer: 64 * 1024, timeout: 10_000 });
-  } catch (error) {
-    const failure = error as { code?: unknown; signal?: unknown; killed?: unknown; stdout?: unknown; stderr?: unknown };
-    throw new Error(`Sandbox startup attestation failed: exit=${String(failure.code ?? "unknown")}, signal=${String(failure.signal ?? "none")}, killed=${String(failure.killed ?? false)}, stdout=${boundedDiagnostic(failure.stdout)}, stderr=${boundedDiagnostic(failure.stderr)}.`);
+  const evidence: string[] = [];
+  for (const attempt of [1, 2, 3] as const) {
+    try {
+      const observed = await execFileAsync(sbxPath, ["exec", "--user", "root", sandboxName, "/usr/bin/env", "-u", "BASH_ENV", "-u", "ENV", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "/bin/sh", "-ceu", script, "pi-worker-startup-attestation", runtimeRoot, workspaceRoot], { encoding: "utf8", maxBuffer: 64 * 1024, timeout: 10_000 });
+      if (isCompleteStartupAttestation(observed.stdout)) {
+        evidence.push(`attempt=${attempt} outcome=success`);
+        return { observed, attempts: attempt, evidence: evidence.join("\n") };
+      }
+      evidence.push(`attempt=${attempt} outcome=incomplete stdout=${boundedDiagnostic(observed.stdout)} stderr=${boundedDiagnostic(observed.stderr)}`);
+      if (attempt < 3) { await new Promise((resolve) => setTimeout(resolve, 1_000)); continue; }
+      throw new Error(`Sandbox startup attestation remained incomplete: ${evidence.join("; ")}.`);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("Sandbox startup attestation remained incomplete:")) throw error;
+      const failure = error as { code?: unknown; signal?: unknown; killed?: unknown; stdout?: unknown; stderr?: unknown };
+      const stdout = failure.stdout === undefined || failure.stdout === null ? "" : String(failure.stdout);
+      const stderr = failure.stderr === undefined || failure.stderr === null ? "" : String(failure.stderr);
+      const diagnostic = `attempt=${attempt} outcome=failure exit=${String(failure.code ?? "unknown")} signal=${String(failure.signal ?? "none")} killed=${String(failure.killed ?? false)} stdout=${boundedDiagnostic(stdout)} stderr=${boundedDiagnostic(stderr)}`;
+      evidence.push(diagnostic);
+      const retryableSigpipe = failure.signal === "SIGPIPE" && stdout === "" && stderr === "";
+      if (retryableSigpipe && attempt < 3) { await new Promise((resolve) => setTimeout(resolve, 1_000)); continue; }
+      throw new Error(`Sandbox startup attestation failed: ${evidence.join("; ")}.`);
+    }
   }
+  throw new Error("Sandbox startup attestation exhausted its bounded attempt set.");
+}
+
+function isCompleteStartupAttestation(stdout: string): boolean {
+  return stdout.endsWith("PI_WORKER_RUNTIME_ROOT_V1\n") && /^platform=\S+$/m.test(stdout) && /^cpu=\d+$/m.test(stdout) && /^memoryBytes=\d+$/m.test(stdout) && /^runtime=\{.*\}$/m.test(stdout) && /^resource=[a-f0-9]{64}$/m.test(stdout);
 }
 
 function boundedDiagnostic(value: unknown): string {
@@ -264,6 +287,9 @@ function assertWorkerSandboxRemovalReference(value: WorkerSandboxReference): voi
   if (value.observedRuntimeSha256 !== undefined && (!SHA256.test(value.observedRuntimeSha256) || value.observedRuntimeSha256 !== value.runtimeProvenanceSha256)) throw new Error("Invalid observed runtime digest.");
   if (value.inspectEvidenceSha256 !== undefined && !SHA256.test(value.inspectEvidenceSha256)) throw new Error("Invalid Sandbox inspect evidence digest.");
   if (value.sbxVersionEvidenceSha256 !== undefined && !SHA256.test(value.sbxVersionEvidenceSha256)) throw new Error("Invalid sbx version evidence digest.");
+  if (value.startupAttestationAttempts !== undefined && value.startupAttestationAttempts !== 1 && value.startupAttestationAttempts !== 2 && value.startupAttestationAttempts !== 3) throw new Error("Invalid Sandbox startup attestation attempt count.");
+  if (value.startupAttestationRecoverySha256 !== undefined && ((value.startupAttestationAttempts ?? 0) < 2 || !SHA256.test(value.startupAttestationRecoverySha256))) throw new Error("Invalid Sandbox startup attestation recovery evidence.");
+  if ((value.startupAttestationAttempts ?? 0) > 1 && !SHA256.test(value.startupAttestationRecoverySha256 ?? "")) throw new Error("Recovered Sandbox startup attestation requires evidence.");
   workspaceOwnership(value);
   if (![value.workspaceRoot, value.workingDirectory, value.codeRoot].every((source) => path.isAbsolute(source)) || (!value.reviewOverlay && !pathWithin(value.workspaceRoot, value.workingDirectory)) || (value.reviewOverlay && value.workingDirectory !== value.reviewOverlay.mergedDirectory) || ![value.piCli, value.rpcLauncher, value.codingAgentDir].every((guestPath) => path.posix.isAbsolute(guestPath) && path.posix.normalize(guestPath) === guestPath) || value.codingAgentDir !== "/run/pi-worker/agent") throw new Error("Invalid exact Worker Sandbox runtime paths.");
   if (value.reviewOverlay) { assertReviewWorkspaceOverlay(value.reviewOverlay, false); if (value.reviewOverlay.workerId !== value.workerId || value.reviewOverlay.runId !== value.runId || !value.mounts.some((mount) => mount.source === value.reviewOverlay!.lowerDirectory && mount.readOnly === true)) throw new Error("Invalid exact Worker Sandbox review OverlayFS binding."); }
