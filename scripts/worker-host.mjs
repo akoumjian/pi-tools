@@ -2,10 +2,12 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import path from "node:path";
 import { RpcClient } from "./worker-rpc/rpc-client.js";
 import { captureAsyncJobProcessIdentity } from "../dist/worker-host/extensions/_shared/async-job-process.js";
+import { hasAttestedManagedWorkerAcpExtension } from "../dist/worker-host/extensions/_shared/acp-delegate-provenance.js";
+import { hasAttestedManagedPersonalAgyAdapter, parseWorkerGuestCapabilities } from "../dist/worker-host/extensions/_shared/agy-personal-contract.js";
 import { writeAtomicJson } from "../dist/worker-host/extensions/_shared/atomic-json.js";
 import { checkedWorkerPrompt } from "../dist/worker-host/extensions/_shared/worker-rpc-prompt.js";
 import { executeWorkerBeadsHostRequest, executeWorkerResultHostRequest } from "../dist/worker-host/extensions/worker/host-runtime.js";
@@ -24,6 +26,9 @@ if (typeof config.cancellationFile !== "string" || !path.isAbsolute(config.cance
 if (typeof config.launchManifestFile !== "string" || !path.isAbsolute(config.launchManifestFile) || !/^[a-f0-9]{64}$/.test(config.launchManifestSha256 ?? "")) throw new Error("Worker host config requires an exact Sandbox launch manifest.");
 if (createHash("sha256").update(readFileSync(config.launchManifestFile)).digest("hex") !== config.launchManifestSha256) throw new Error("Worker Sandbox launch manifest hash mismatch.");
 if (config.timeoutMs !== undefined && (!Number.isSafeInteger(config.timeoutMs) || config.timeoutMs <= 0)) throw new Error("Worker host timeoutMs must be a positive safe integer when explicitly configured.");
+// A capable release's complete capability record must be exact before any guest is trusted to echo it.
+const expectedCapabilities = parseWorkerGuestCapabilities(config.runtimeProvenance?.capabilities, config.runtimeProvenance?.extensionPaths ?? [], "Worker host runtime provenance");
+if (expectedCapabilities && !isDeepStrictEqual(expectedCapabilities, config.runtimeProvenance.capabilities)) throw new Error("Worker host runtime provenance capability is not the exact validated record.");
 const processIdentity = captureAsyncJobProcessIdentity(process.pid, process.env.PI_WORKER_JOB_TOKEN);
 writeAtomicJson(config.processFile, { version: 2, workerId: config.workerId, runId: config.runId, ...processIdentity, nonce: config.processNonce, hostConfigFile: config.hostConfigFile, startedAt: new Date().toISOString() });
 assertLaunchAuthorization();
@@ -68,7 +73,7 @@ const client = new RpcClient({
       const recoveringAcceptedResult = hostAdmissionState === "accepted";
       if (hostAdmissionState === "submitting") { await resultAdmission; return executeWorkerResultHostRequest(payload); }
       if (!recoveringAcceptedResult) {
-        if (runtimeState.admissionState !== "submitting" || runtimeState.activeJobCount !== 0 || runtimeState.pendingCompletionFollowUp) throw new Error("Worker runtime is not quiescent for result admission.");
+        if (runtimeState.admissionState !== "submitting" || runtimeState.activeJobCount !== 0 || runtimeState.activeDelegateCount !== 0 || runtimeState.pendingCompletionFollowUp) throw new Error("Worker runtime is not quiescent for result admission.");
         hostAdmissionState = "submitting";
         resultAdmission = (async () => { await drainAdmittedMutations(); return executeWorkerResultHostRequest(payload); })();
       } else resultAdmission = Promise.resolve().then(() => executeWorkerResultHostRequest(payload));
@@ -118,7 +123,7 @@ try {
   const promptStart = observePromptStart(client);
   const promptAttempt = checkedWorkerPrompt(client, config.prompt).then(() => promptStart.acknowledge(), (error) => { if (isPromptResponseTimeout(error) && promptStart.sawCompaction()) return; promptStart.fail(error); });
   await Promise.all([promptAttempt, promptStart.promise, resultSettlement]);
-  if (!runtimeState || runtimeState.admissionState !== "accepted" || runtimeState.agentPhase !== "idle" || runtimeState.activeJobCount !== 0 || runtimeState.pendingCompletionFollowUp) throw new Error(`Worker typed runtime state was not quiescent after result submission: ${JSON.stringify(runtimeState)}`);
+  if (!runtimeState || runtimeState.admissionState !== "accepted" || runtimeState.agentPhase !== "idle" || runtimeState.activeJobCount !== 0 || runtimeState.activeDelegateCount !== 0 || runtimeState.pendingCompletionFollowUp) throw new Error(`Worker typed runtime state was not quiescent after result submission: ${JSON.stringify(runtimeState)}`);
   writeAtomicJson(config.settledFile, { version: 1, workerId: config.workerId, runId: config.runId, sessionId: config.sessionId, resultFile: config.resultFile, helloFile: config.helloFile, stateFile: config.stateFile, settledAt: new Date().toISOString() });
   completedSuccessfully = true;
   process.stdout.write(`${JSON.stringify({ type: "worker_host_result", workerId: config.workerId, runId: config.runId, sessionId: config.sessionId, resultFile: config.resultFile })}\n`);
@@ -163,17 +168,22 @@ async function drainAdmittedMutations() {
 }
 function validateHello(value) {
   const expected = config.runtimeProvenance;
-  const keys = ["version","workerId","runId","role","sessionId","protocolVersion","sandboxName","creationNonce","piRevision","profileRevision","piToolsRevision","piDocparserRevision","stagedLockSha256","resourceManifestSha256","runtimeProvenanceSha256","imageDigest","kitSha256","sbxVersion","sbxBuildCommit","inspectEvidenceSha256","sbxVersionEvidenceSha256","extensionPaths",...(expected.observedSandboxId ? ["observedSandboxId"] : []),"observedRuntimeSha256"];
+  const keys = ["version","workerId","runId","role","sessionId","protocolVersion","sandboxName","creationNonce","piRevision","profileRevision","piToolsRevision","piDocparserRevision","stagedLockSha256","resourceManifestSha256","runtimeProvenanceSha256","imageDigest","kitSha256","sbxVersion","sbxBuildCommit","inspectEvidenceSha256","sbxVersionEvidenceSha256","extensionPaths",...(expectedCapabilities ? ["capabilities"] : []),...(expected.observedSandboxId ? ["observedSandboxId"] : []),"observedRuntimeSha256"];
   assertExactObject(value, keys, "Worker runtime hello");
   if (value.version !== 1 || value.workerId !== config.workerId || value.runId !== config.runId || value.role !== config.role || value.sessionId !== config.sessionId || value.protocolVersion !== 1 || value.sandboxName !== config.sandbox.sandboxName || value.creationNonce !== config.sandbox.creationNonce) throw new Error("Worker runtime hello identity mismatch.");
   for (const key of ["piRevision", "profileRevision", "piToolsRevision", "piDocparserRevision", "stagedLockSha256", "resourceManifestSha256", "runtimeProvenanceSha256", "imageDigest", "kitSha256", "sbxVersion", "sbxBuildCommit", "inspectEvidenceSha256", "sbxVersionEvidenceSha256", ...(expected.observedSandboxId ? ["observedSandboxId"] : []), "observedRuntimeSha256"]) if (value[key] !== expected[key]) throw new Error(`Worker runtime hello ${key} mismatch.`);
   if (!Array.isArray(value.extensionPaths) || value.extensionPaths.length > 64 || value.extensionPaths.some((item) => typeof item !== "string" || item.length < 1 || item.length > 4096) || JSON.stringify(value.extensionPaths) !== JSON.stringify(expected.extensionPaths)) throw new Error("Worker runtime hello extensionPaths mismatch.");
+  if (expectedCapabilities && !isDeepStrictEqual(value.capabilities, expectedCapabilities)) throw new Error("Worker runtime hello capabilities mismatch.");
   return value;
 }
 function validateState(value) {
-  assertExactObject(value, ["version","workerId","runId","sequence","agentPhase","activeJobCount","pendingCompletionFollowUp","admissionState"], "Worker runtime state");
-  if (value.version !== 1 || value.workerId !== config.workerId || value.runId !== config.runId || !Number.isSafeInteger(value.sequence) || value.sequence < 1 || !["active", "idle", "shutting_down"].includes(value.agentPhase) || !Number.isSafeInteger(value.activeJobCount) || value.activeJobCount < 0 || value.activeJobCount > 10000 || typeof value.pendingCompletionFollowUp !== "boolean" || !["open", "submitting", "accepted"].includes(value.admissionState)) throw new Error("Invalid worker runtime state.");
-  return value;
+  const legacy = value?.version === 1;
+  assertExactObject(value, legacy
+    ? ["version","workerId","runId","sequence","agentPhase","activeJobCount","pendingCompletionFollowUp","admissionState"]
+    : ["version","workerId","runId","sequence","agentPhase","activeJobCount","activeDelegateCount","pendingCompletionFollowUp","admissionState"], "Worker runtime state");
+  const acpAttested = hasAttestedManagedWorkerAcpExtension(config.runtimeProvenance.extensionPaths) || hasAttestedManagedPersonalAgyAdapter(config.runtimeProvenance.extensionPaths);
+  if ((legacy && acpAttested) || ![1, 2].includes(value.version) || value.workerId !== config.workerId || value.runId !== config.runId || !Number.isSafeInteger(value.sequence) || value.sequence < 1 || !["active", "idle", "shutting_down"].includes(value.agentPhase) || !Number.isSafeInteger(value.activeJobCount) || value.activeJobCount < 0 || value.activeJobCount > 10000 || (!legacy && (!Number.isSafeInteger(value.activeDelegateCount) || value.activeDelegateCount < 0 || value.activeDelegateCount > 1000)) || typeof value.pendingCompletionFollowUp !== "boolean" || !["open", "submitting", "accepted"].includes(value.admissionState)) throw new Error("Invalid worker runtime state.");
+  return legacy ? { ...value, activeDelegateCount: 0 } : value;
 }
 function assertExactObject(value, keys, label) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} must be an object.`);
@@ -197,7 +207,7 @@ function terminalAssistantRuntimeOutcome(event) {
 }
 function waitForResultSettlement(rpcClient, resultFile, timeoutMs, subscribeToSettlementChange) {
   return new Promise((resolve, reject) => {
-    let finished = false; let turnStarted = false; let turnSettled = false; let requestedReviewResultRepair = false; let timeout; let graceTimeout;
+    let finished = false; let turnStarted = false; let turnSettled = false; let turnStartStateSequence = 0; let requestedReviewResultRepair = false; let timeout; let graceTimeout;
     const clearGraceTimeout = () => { if (graceTimeout !== undefined) { clearTimeout(graceTimeout); graceTimeout = undefined; } };
     const finish = (error) => {
       if (finished) return;
@@ -206,16 +216,19 @@ function waitForResultSettlement(rpcClient, resultFile, timeoutMs, subscribeToSe
       unsubscribeEvents(); unsubscribeChanges();
       if (error) reject(error); else resolve();
     };
-    const typedAcceptedIdle = () => runtimeState?.admissionState === "accepted" && runtimeState?.agentPhase === "idle" && runtimeState?.activeJobCount === 0 && !runtimeState?.pendingCompletionFollowUp;
-    const typedOpenIdle = () => runtimeState?.admissionState === "open" && runtimeState?.agentPhase === "idle" && runtimeState?.activeJobCount === 0 && !runtimeState?.pendingCompletionFollowUp;
+    const typedAcceptedIdle = () => runtimeState?.admissionState === "accepted" && runtimeState?.agentPhase === "idle" && runtimeState?.activeJobCount === 0 && runtimeState?.activeDelegateCount === 0 && !runtimeState?.pendingCompletionFollowUp;
+    const typedSettledOpenIdle = () => hostAdmissionState === "open" && runtimeState?.admissionState === "open" && runtimeState?.agentPhase === "idle" && runtimeState?.activeJobCount === 0 && !runtimeState?.pendingCompletionFollowUp;
+    const typedOpenIdle = () => typedSettledOpenIdle() && runtimeState.activeDelegateCount === 0;
+    const typedUnresolvedDelegateIdle = () => typedSettledOpenIdle() && runtimeState.activeDelegateCount > 0 && runtimeState.sequence > turnStartStateSequence;
     const reconcile = () => {
       if (finished || !turnSettled) { clearGraceTimeout(); return; }
       if (existsSync(resultFile) && typedAcceptedIdle()) { finish(); return; }
-      if (existsSync(resultFile) || !typedOpenIdle()) { clearGraceTimeout(); return; }
+      if (existsSync(resultFile) || (!typedOpenIdle() && !typedUnresolvedDelegateIdle())) { clearGraceTimeout(); return; }
       if (graceTimeout !== undefined) return;
       graceTimeout = setTimeout(async () => {
         graceTimeout = undefined;
-        if (finished || !turnSettled || existsSync(resultFile) || !typedOpenIdle()) return reconcile();
+        if (finished || !turnSettled || existsSync(resultFile) || (!typedOpenIdle() && !typedUnresolvedDelegateIdle())) return reconcile();
+        if (typedUnresolvedDelegateIdle()) return finish(new Error(`Worker turn settled with ${runtimeState.activeDelegateCount} unresolved ACP delegate ownership record(s) and no worker_result_submit.`));
         if (latestRuntimeError) return finish(new Error(`Worker agent failed before result submission: ${latestRuntimeError}`));
         if (config.role !== "review" || requestedReviewResultRepair) return finish(new Error("Worker turn settled without worker_result_submit."));
         requestedReviewResultRepair = true; turnStarted = false; turnSettled = false;
@@ -225,7 +238,7 @@ function waitForResultSettlement(rpcClient, resultFile, timeoutMs, subscribeToSe
     };
     const unsubscribeChanges = subscribeToSettlementChange(reconcile);
     const unsubscribeEvents = rpcClient.onEvent((event) => {
-      if (event.type === "agent_start") { turnStarted = true; turnSettled = false; clearGraceTimeout(); return; }
+      if (event.type === "agent_start") { turnStarted = true; turnSettled = false; turnStartStateSequence = runtimeState?.sequence ?? 0; clearGraceTimeout(); return; }
       if (event.type === "agent_settled" && turnStarted) { turnSettled = true; setImmediate(reconcile); }
     });
     if (timeoutMs !== undefined) timeout = setTimeout(() => finish(new Error(`Worker result settlement timed out after ${timeoutMs}ms.`)), timeoutMs);

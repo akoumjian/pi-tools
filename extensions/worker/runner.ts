@@ -11,13 +11,16 @@ import { workerHostJobIdentity } from "../_shared/worker-host-job.js";
 import type { WorkerRole } from "./registry.js";
 import type { WorkerSandboxReference } from "./sandbox.js";
 import type { WorkerCacheLineageRecord } from "./cache-lineage.js";
+import { MANAGED_PERSONAL_AGY_ENV, hasAttestedManagedPersonalAgyAdapter, parseManagedPersonalAgyGuestSelection, parseWorkerGuestCapabilities, type ManagedPersonalAgyGuestSelection, type WorkerGuestCapabilities } from "../_shared/agy-personal-contract.js";
 
 export type WorkerBeadsRoute = { prefix: "personal"; path: string; databasePath: string };
 export type WorkerLaunchRecord = {
   workerId: string; runId: string; jobId: string; sessionId: string; sessionFile: string; workerRoot: string; workspaceRoot: string;
   taskIds: string[]; role: WorkerRole; modelSelection: string; cacheLineage?: WorkerCacheLineageRecord;
+  /** Host-provisioned private agy selection; only ever set for an exact selected work run. */
+  personalAgy?: ManagedPersonalAgyGuestSelection;
 };
-export type WorkerRuntimeProvenance = { protocolVersion: 1; sandboxName: string; creationNonce: string; piRevision: string; profileRevision: string; piToolsRevision: string; piDocparserRevision: string; stagedLockSha256: string; resourceManifestSha256: string; runtimeProvenanceSha256: string; imageDigest: string; kitSha256: string; sbxVersion: "v0.49.1"; sbxBuildCommit: string; inspectEvidenceSha256: string; sbxVersionEvidenceSha256: string; extensionPaths: string[]; observedSandboxId?: string; observedRuntimeSha256: string };
+export type WorkerRuntimeProvenance = { protocolVersion: 1; sandboxName: string; creationNonce: string; piRevision: string; profileRevision: string; piToolsRevision: string; piDocparserRevision: string; stagedLockSha256: string; resourceManifestSha256: string; runtimeProvenanceSha256: string; imageDigest: string; kitSha256: string; sbxVersion: "v0.49.1"; sbxBuildCommit: string; inspectEvidenceSha256: string; sbxVersionEvidenceSha256: string; extensionPaths: string[]; capabilities?: WorkerGuestCapabilities; observedSandboxId?: string; observedRuntimeSha256: string };
 export type WorkerHostConfig = {
   version: 2; backend: "docker-sandbox"; workerId: string; runId: string; sessionId: string; sessionFile: string; sessionDir: string;
   workerRoot: string; workspaceRoot: string; supervisionRoot: string; asyncJobRoot: string; taskIds: string[]; role: WorkerRole; cacheLineage?: WorkerCacheLineageRecord;
@@ -45,7 +48,7 @@ export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, i
   if (!input.sandbox.observedRuntimeSha256 || !input.sandbox.createEvidenceSha256 || !input.sandbox.inspectEvidenceSha256 || !input.sandbox.sbxVersionEvidenceSha256) throw new Error("Worker Sandbox host observation is required before supervisor launch.");
   if (record.role === "review" && !input.sandbox.reviewOverlay?.setupEvidenceSha256) throw new Error("Review worker launch requires exact writable disposable OverlayFS setup evidence.");
   if (record.role !== "review" && input.sandbox.reviewOverlay) throw new Error("Non-review worker launch refused unexpected review OverlayFS authority.");
-  const runtimeProvenance: WorkerRuntimeProvenance = { protocolVersion: 1, sandboxName: input.sandbox.sandboxName, creationNonce: input.sandbox.creationNonce, piRevision: input.sandbox.revisions.pi, profileRevision: input.sandbox.revisions.profile, piToolsRevision: input.sandbox.revisions.piTools, piDocparserRevision: input.sandbox.revisions.piDocparser, stagedLockSha256: input.sandbox.stagedLockSha256, resourceManifestSha256: input.sandbox.resourceManifestSha256, runtimeProvenanceSha256: input.sandbox.runtimeProvenanceSha256, imageDigest: input.sandbox.imageDigest, kitSha256: input.sandbox.kitSha256, sbxVersion: input.sandbox.sbxVersion, sbxBuildCommit: input.sandbox.sbxBuildCommit, inspectEvidenceSha256: input.sandbox.inspectEvidenceSha256, sbxVersionEvidenceSha256: input.sandbox.sbxVersionEvidenceSha256, extensionPaths: [...input.sandbox.extensionPaths], ...(input.sandbox.observedSandboxId ? { observedSandboxId: input.sandbox.observedSandboxId } : {}), observedRuntimeSha256: input.sandbox.observedRuntimeSha256 };
+  const runtimeProvenance = workerRuntimeProvenance(input.sandbox);
   const config: WorkerHostConfig = {
     version: 2, backend: "docker-sandbox", workerId: record.workerId, runId: record.runId, sessionId: record.sessionId,
     sessionFile: record.sessionFile, sessionDir: path.dirname(record.sessionFile), workerRoot: record.workerRoot, workspaceRoot: record.workspaceRoot,
@@ -58,11 +61,13 @@ export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, i
   config.rpcArgs = buildWorkerRpcArgs(config);
   const authorization = { version: 2, workerId: config.workerId, runId: config.runId, processNonce: config.processNonce, sandboxName: config.sandbox.sandboxName, creationNonce: config.sandbox.creationNonce };
   writeFileSync(authorizationFile, `${JSON.stringify(authorization, null, 2)}\n`, { mode: 0o600 });
+  const personalAgy = record.personalAgy === undefined ? undefined : verifiedPersonalAgyEnvironment(record, input.sandbox);
   const guestEnvironment: Record<string, string> = {
     HOME: "/home/agent", ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat01-abcdefghijklmnop", PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", SHELL: "/bin/bash", GIT_OPTIONAL_LOCKS: "0", SEARXNG_URL: config.sandbox.searxngUrl, PI_CODING_AGENT_DIR: config.sandbox.codingAgentDir,
     PI_WORKER_HOST_RPC: "1", PI_WORKER_ID: config.workerId, PI_WORKER_RUN_ID: config.runId, PI_WORKER_WORKSPACE_ROOT: config.workspaceRoot,
     PI_WORKER_STATE_ROOT: config.workerRoot, PI_WORKER_ASYNC_JOB_ROOT: config.asyncJobRoot, PI_WORKER_TASK_IDS: JSON.stringify(config.taskIds), PI_WORKER_ROLE: config.role,
-    PI_WORKER_RUNTIME_PROVENANCE: JSON.stringify(runtimeProvenance), ...(config.cacheLineage ? { PI_WORKER_CACHE_LINEAGE: JSON.stringify(config.cacheLineage) } : {})
+    PI_WORKER_RUNTIME_PROVENANCE: JSON.stringify(runtimeProvenance), ...(config.cacheLineage ? { PI_WORKER_CACHE_LINEAGE: JSON.stringify(config.cacheLineage) } : {}),
+    ...(personalAgy ? { [MANAGED_PERSONAL_AGY_ENV]: personalAgy } : {})
   };
   const launchManifestText = `${JSON.stringify({ version: 1, sbxPath: config.sbxPath, sandbox: config.sandbox, guestEnvironment }, null, 2)}\n`;
   config.launchManifestSha256 = createHash("sha256").update(launchManifestText).digest("hex");
@@ -83,6 +88,24 @@ export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, i
   return { handle, config, configFile };
 }
 
+/** Exact host launch provenance. A capable release carries its complete validated capability record. */
+export function workerRuntimeProvenance(sandbox: WorkerSandboxReference): WorkerRuntimeProvenance {
+  if (!sandbox.observedRuntimeSha256 || !sandbox.inspectEvidenceSha256 || !sandbox.sbxVersionEvidenceSha256) throw new Error("Worker Sandbox host observation is required before supervisor launch.");
+  const capabilities = parseWorkerGuestCapabilities(sandbox.capabilities, sandbox.extensionPaths, "Worker Sandbox reference");
+  return { protocolVersion: 1, sandboxName: sandbox.sandboxName, creationNonce: sandbox.creationNonce, piRevision: sandbox.revisions.pi, profileRevision: sandbox.revisions.profile, piToolsRevision: sandbox.revisions.piTools, piDocparserRevision: sandbox.revisions.piDocparser, stagedLockSha256: sandbox.stagedLockSha256, resourceManifestSha256: sandbox.resourceManifestSha256, runtimeProvenanceSha256: sandbox.runtimeProvenanceSha256, imageDigest: sandbox.imageDigest, kitSha256: sandbox.kitSha256, sbxVersion: sandbox.sbxVersion, sbxBuildCommit: sandbox.sbxBuildCommit, inspectEvidenceSha256: sandbox.inspectEvidenceSha256, sbxVersionEvidenceSha256: sandbox.sbxVersionEvidenceSha256, extensionPaths: [...sandbox.extensionPaths], ...(capabilities ? { capabilities } : {}), ...(sandbox.observedSandboxId ? { observedSandboxId: sandbox.observedSandboxId } : {}), observedRuntimeSha256: sandbox.observedRuntimeSha256 };
+}
+
+/** The guest selection is delivered only through this hash-bound launch manifest, for the exact attested work run. */
+export function verifiedPersonalAgyEnvironment(record: WorkerLaunchRecord, sandbox: WorkerSandboxReference): string {
+  const text = JSON.stringify(record.personalAgy);
+  const selection = parseManagedPersonalAgyGuestSelection(text);
+  // Both the selection and the release capability are exact-parsed against the same pinned record.
+  const releaseCapabilities = parseWorkerGuestCapabilities(sandbox.capabilities, sandbox.extensionPaths, "Worker Sandbox reference");
+  if (record.role !== "work" || selection.workerId !== record.workerId || selection.runId !== record.runId || sandbox.workerId !== record.workerId || sandbox.runId !== record.runId || sandbox.reviewOverlay || !hasAttestedManagedPersonalAgyAdapter(sandbox.extensionPaths) || !releaseCapabilities) {
+    throw new Error("Personal agy launch selection does not match this exact attested capable work Sandbox.");
+  }
+  return text;
+}
 export function readWorkerHostProcess(processFile: string): WorkerHostProcess { const value = JSON.parse(readFileSync(processFile, "utf8")) as Partial<WorkerHostProcess>; if (value.version !== 2 || typeof value.workerId !== "string" || typeof value.runId !== "string" || !Number.isInteger(value.pid) || typeof value.processToken !== "string" || typeof value.processStartToken !== "string" || typeof value.nonce !== "string" || typeof value.hostConfigFile !== "string" || typeof value.startedAt !== "string") throw new Error(`Invalid worker host process marker: ${processFile}`); return value as WorkerHostProcess; }
 export function readWorkerHostSettlement(settledFile: string): WorkerHostSettlement { const value = JSON.parse(readFileSync(settledFile, "utf8")) as Partial<WorkerHostSettlement>; if (value.version !== 1 || typeof value.workerId !== "string" || typeof value.runId !== "string" || typeof value.sessionId !== "string" || typeof value.resultFile !== "string" || typeof value.settledAt !== "string") throw new Error(`Invalid worker host settlement: ${settledFile}`); return value as WorkerHostSettlement; }
 export function buildWorkerRpcArgs(config: WorkerHostConfig): string[] {

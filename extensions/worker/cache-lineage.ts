@@ -17,6 +17,8 @@ import {
 import path from "node:path";
 import { types as utilTypes } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { hasAttestedManagedWorkerAcpExtension } from "../_shared/acp-delegate-provenance.js";
+import { MANAGED_PERSONAL_AGY_ENV, hasAttestedManagedPersonalAgyAdapter } from "../_shared/agy-personal-contract.js";
 type WorkerRoute = { provider: string; model: string; thinkingLevel: string };
 
 export const CODEX_CACHE_LINEAGE_API = "openai-codex-responses";
@@ -43,7 +45,18 @@ export const MANAGED_WORKER_TOOL_NAMES = [
   "document_parse"
 ] as const;
 
-const MANAGED_WORKER_TOOL_NAME_SET = new Set<string>(MANAGED_WORKER_TOOL_NAMES);
+export const MANAGED_WORKER_ACP_TOOL_NAME = "acp_delegate" as const;
+
+export function managedWorkerToolNames(
+  extensionPaths: readonly string[] = workerRuntimeExtensionPaths(),
+  personalAgySelected = process.env[MANAGED_PERSONAL_AGY_ENV] !== undefined
+): string[] {
+  // The personal agy adapter is inert without the host's exact run selection, so it authorizes the tool only then.
+  const acpEnabled = hasAttestedManagedWorkerAcpExtension(extensionPaths) || (personalAgySelected && hasAttestedManagedPersonalAgyAdapter(extensionPaths));
+  return acpEnabled
+    ? [MANAGED_WORKER_TOOL_NAMES[0], MANAGED_WORKER_TOOL_NAMES[1], MANAGED_WORKER_ACP_TOOL_NAME, ...MANAGED_WORKER_TOOL_NAMES.slice(2)]
+    : [...MANAGED_WORKER_TOOL_NAMES];
+}
 const CAPTURE_HOLDER_KEY = Symbol.for("@akoumjian/pi-tools/worker-cache-lineage-capture");
 const CAPTURE_HOLDER_VERSION = 3;
 const ADOPTION_VERSION = 4;
@@ -464,6 +477,9 @@ export function registerWorkerCacheLineageRuntimeHooks(api: ExtensionAPI, cacheL
 }
 
 export function createWorkerCacheLineageRuntime(record: WorkerCacheLineageRecord | undefined): WorkerCacheLineageRuntime {
+  const allowedToolNames = managedWorkerToolNames();
+  const allowedToolNameSet = new Set(allowedToolNames);
+  const guardTool = (toolName: string) => guardManagedWorkerTool(toolName, allowedToolNameSet);
   if (!record || record.mode === "fresh") {
     return {
       transformPayload: (payload) => payload,
@@ -471,13 +487,13 @@ export function createWorkerCacheLineageRuntime(record: WorkerCacheLineageRecord
       observeProviderResponse: () => {},
       observeAssistantMessage: () => {},
       retireAfterCompaction: () => {},
-      guardTool: guardManagedWorkerTool,
+      guardTool,
       status: () => ({ mode: "fresh", reason: record?.reason ?? "Cache lineage was not configured." }),
       restoreNetwork: () => {}
     };
   }
 
-  const controller = new EligibleRuntimeController(record);
+  const controller = new EligibleRuntimeController(record, allowedToolNames);
   controller.installNetworkGuards();
   return {
     transformPayload: (payload, context) => controller.transformPayload(payload, context),
@@ -485,7 +501,7 @@ export function createWorkerCacheLineageRuntime(record: WorkerCacheLineageRecord
     observeProviderResponse: (status) => controller.observeProviderResponse(status),
     observeAssistantMessage: (message, context) => controller.observeAssistantMessage(message, context),
     retireAfterCompaction: (reason) => controller.retireAfterCompaction(reason),
-    guardTool: guardManagedWorkerTool,
+    guardTool,
     status: () => controller.status(),
     restoreNetwork: () => controller.restoreNetwork()
   };
@@ -508,6 +524,7 @@ type RetirementState = {
 
 class EligibleRuntimeController {
   private readonly capture: ParentCacheLineageCapture;
+  private readonly managedToolNameSet: Set<string>;
   private adoption: AdoptionState | undefined;
   private pendingAdoption: AdoptionState | undefined;
   private disabledReason: string | undefined;
@@ -520,7 +537,11 @@ class EligibleRuntimeController {
   private originalWebSocket: typeof globalThis.WebSocket | undefined;
   private readonly inheritedWebSockets = new Set<WebSocket>();
 
-  constructor(private readonly record: Extract<WorkerCacheLineageRecord, { mode: "eligible" }>) {
+  constructor(
+    private readonly record: Extract<WorkerCacheLineageRecord, { mode: "eligible" }>,
+    private readonly managedToolNames: readonly string[]
+  ) {
+    this.managedToolNameSet = new Set(managedToolNames);
     this.capture = readWorkerSnapshot(record);
     const hasAdoption = existsSync(record.adoptionFile);
     const hasFallback = existsSync(record.fallbackFile);
@@ -796,12 +817,12 @@ class EligibleRuntimeController {
     const workerReplay = replayPayloadTools(payload, currentInput, "worker Codex tools");
     const effectiveWorkerToolNames = [...workerReplay.tools.keys()];
     if (
-      effectiveWorkerToolNames.length !== MANAGED_WORKER_TOOL_NAMES.length ||
-      effectiveWorkerToolNames.some((name) => !MANAGED_WORKER_TOOL_NAME_SET.has(name))
+      effectiveWorkerToolNames.length !== this.managedToolNames.length ||
+      effectiveWorkerToolNames.some((name) => !this.managedToolNameSet.has(name))
     ) {
       throw new Error("Worker Codex effective tool set does not exactly match the managed-worker allowlist.");
     }
-    const workerToolNames = [...MANAGED_WORKER_TOOL_NAMES];
+    const workerToolNames = [...this.managedToolNames];
     const workerTools = workerToolNames.map((name) => workerReplay.tools.get(name)!);
     const suffixTouchedTools = replayToolItems(new Map(parentReplay.tools), rawSuffix, "worker Codex tools").touched;
     const appendedTools: JsonObject[] = [];
@@ -1359,8 +1380,21 @@ function freshLineage(reason: string): WorkerCacheLineageRecord {
   return { version: 1, mode: "fresh", reason: truncateUtf8(reason, 512) };
 }
 
-function guardManagedWorkerTool(toolNameValue: string): { block: true; reason: string; terminate: true } | undefined {
-  if (MANAGED_WORKER_TOOL_NAME_SET.has(toolNameValue)) return undefined;
+function workerRuntimeExtensionPaths(): string[] {
+  const raw = process.env.PI_WORKER_RUNTIME_PROVENANCE;
+  if (raw === undefined) return [];
+  let value: unknown;
+  try { value = JSON.parse(raw); }
+  catch { throw new Error("Managed-worker runtime provenance is not valid JSON for tool authorization."); }
+  const extensionPaths = isJsonObject(value) ? value.extensionPaths : undefined;
+  if (!Array.isArray(extensionPaths) || extensionPaths.some((entry) => typeof entry !== "string")) {
+    throw new Error("Managed-worker runtime provenance has no valid extension path list for tool authorization.");
+  }
+  return extensionPaths;
+}
+
+function guardManagedWorkerTool(toolNameValue: string, allowedToolNames: ReadonlySet<string>): { block: true; reason: string; terminate: true } | undefined {
+  if (allowedToolNames.has(toolNameValue)) return undefined;
   return {
     block: true,
     reason: `Managed worker tool ${toolNameValue} is not authorized by the worker runtime allowlist.`,

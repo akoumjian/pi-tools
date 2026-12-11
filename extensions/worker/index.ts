@@ -6,6 +6,7 @@ import { Text, stripTerminalSequences, truncateToWidth, visibleWidth, type Compo
 import { defineTool, type AgentToolResult, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { resolveExtensionModel, assertChildAgentRouteAllowed, parseModelThinkingPair } from "../_shared/model-spec.js";
 import { throwIfAborted } from "../_shared/cancellation.js";
+import { claimRoutedAsyncCompletion, type RoutedAsyncCompletionClaim } from "../_shared/async-completion-route.js";
 import { asyncJobProcessStartToken, createAsyncJobId, probeAsyncJobProcessIdentity, signalAsyncJobProcessIdentity, type AsyncJobProcessIdentityLiveness } from "../_shared/async-job.js";
 import * as asyncJobProcessPackage from "../_shared/async-job-process.js";
 import * as atomicJsonPackage from "../_shared/atomic-json.js";
@@ -36,6 +37,7 @@ import { createWorkerSession, forkWorkerSession, readWorkerSessionHeader, readWo
 import { launchWorkerHost, readWorkerHostProcess, readWorkerHostSettlement, type WorkerLaunchRecord } from "./runner.js";
 import { renderWorkerRuntimePrompt } from "./prompts.js";
 import { contextInputs, inputMounts, validateAdditionalInputs, type RetainedInput } from "./inputs.js";
+import { admitManagedPersonalAgyRun, assertManagedPersonalAgyRelease, assertManagedPersonalAgyRunBinding, isLiveRuntime, managedPersonalAgyCacheBoundary, managedPersonalAgyGuestSelection, managedPersonalAgyMounts, provisionManagedPersonalAgyAsync, type ManagedPersonalAgyAnyRunRuntime, type ManagedPersonalAgySelector } from "./agy-personal.js";
 import { inspectInterruptedGitState, inventoryWorkerRepositories, snapshotWorkerRepositories, type RepositorySnapshot } from "./inventory.js";
 import { countSessionLines, openWorkerSessionViewer, sanitizeViewText, type WorkerSessionViewTarget } from "./view.js";
 import { canonicalPathWithin, canonicalRepository, trustedGit } from "./trusted-git.js";
@@ -70,10 +72,25 @@ type RunRuntime = {
   sandbox: WorkerSandboxReference; contextFile?: string; inputs: RetainedInput[];
   repositoryBefore: RepositorySnapshot[]; pendingWorkSessionId?: string; interruptionWarnings?: string[]; runtimeFingerprint: string; releaseOrdinal: number;
   launchProjectCwd?: string; parentSessionId?: string;
+  /** Host-selected private Personal Free agy admission for this exact work run; absent by default. */
+  personalAgy?: ManagedPersonalAgyAnyRunRuntime;
 };
 type WorkerRuntime = { version: 2; inputs: RetainedInput[]; repositoryBaselines?: Array<{ path: string; resolvedCommit: string }>; cacheLineage?: WorkerCacheLineageRecord };
 type PendingRun = { workerId: string; runId: string; parentSessionFile: string; parentSessionId: string; runtime: RunRuntime };
 type ActiveRun = { runId: string; handle: ManagedAsyncJobHandle };
+type WorkerCompletionEvent = {
+  event: "worker_settled";
+  workerId: string;
+  runId: string;
+  role: WorkerRole;
+  outcome: NonNullable<WorkerRunRecord["outcome"]>;
+  outcomeSource: NonNullable<WorkerRunRecord["outcomeSource"]>;
+  summary?: string;
+  question?: string;
+  repositoryCount: number;
+  artifactCount: number;
+  errors?: Array<{ scope: "run" | "repositories" | "artifacts"; message: string }>;
+};
 type LifecycleClaimKind = "launch" | "settlement" | "cancellation";
 type LifecycleAdmissionRecord = { version: 1; workerId: string; runId: string; claimKind: LifecycleClaimKind; claimNonce: string; pid: number; processStartToken: string; startedAt: string };
 class WorkerHostIdentityError extends Error {}
@@ -104,6 +121,9 @@ export type WorkerExtensionDependencies = {
   hostTerminationGraceAttempts?: number; hostForcedTerminationAttempts?: number; hostProbeDelayMs?: number;
   readProcessStartToken?: (pid: number) => string | undefined; ownerProbeIntervalMs?: number; ownerWaitTimeoutMs?: number;
   cancellationResultGraceMs?: number; cancellationEofGraceMs?: number;
+  /** Internal host API: select the private Personal Free agy mode (exact synthetic or live-trial selection) for one exact planned work run. */
+  selectManagedPersonalAgy?: ManagedPersonalAgySelector;
+  provisionManagedPersonalAgy?: (sbxPath: string, reference: WorkerSandboxReference, runtime: ManagedPersonalAgyAnyRunRuntime) => ManagedPersonalAgyAnyRunRuntime | Promise<ManagedPersonalAgyAnyRunRuntime>;
 };
 
 export default function workerExtension(api: ExtensionAPI): void { registerWorkerExtension(api); }
@@ -131,6 +151,9 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
   const sandboxRelease = overrides.sandboxRelease ?? (testLaunch ? testWorkerSandboxRelease() : undefined);
   const createSandbox = overrides.createSandbox ?? (testLaunch ? ((_sbx, reference) => ({ ...reference, createEvidenceSha256: "f".repeat(64) })) : createWorkerSandboxAsync);
   const removeSandbox = overrides.removeSandbox ?? (testLaunch ? (() => {}) : settleWorkerSandboxAsync);
+  const provisionPersonalAgy = overrides.provisionManagedPersonalAgy ?? (testLaunch
+    ? ((_sbx: string, reference: WorkerSandboxReference, runtime: ManagedPersonalAgyAnyRunRuntime) => { assertManagedPersonalAgyRunBinding(reference, runtime); return { ...runtime, provisionEvidenceSha256: "e".repeat(64), ...(isLiveRuntime(runtime) ? { provisionGeneration: randomUUID() } : {}) }; })
+    : provisionManagedPersonalAgyAsync);
   const cleanupHostLogs = overrides.cleanupHostLogs ?? ((registry: WorkerRegistry, worker: WorkerRegistryRecord) => planSettledWorkerHostLogs(registry, worker, hostJobRoot));
   const removePreparedAuditFilesystem = overrides.removePreparedAuditFilesystem ?? removeCompletedPreparedAuditFilesystem;
   const verifyHostIdentity = overrides.waitForHostIdentity ?? waitForWorkerHostIdentity;
@@ -152,6 +175,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
   const starting = new Map<string, { runId: string; completion: Promise<void> }>();
   const terminalRecoveries = new Map<string, Promise<"cancelled" | "failed" | "not_active">>();
   const deliveredRecovery = new Set<string>();
+  const routedCompletionClaims = new Map<string, RoutedAsyncCompletionClaim>();
   let unconfirmedWarningGeneration = 0;
   const warnedUnconfirmedRuns = new Set<string>();
   const cleanupInventoryByParent = new Map<string, CleanupInventory>();
@@ -160,6 +184,14 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
   const cleanupInFlight = new Map<string, Promise<CleanupInventory>>();
   const lifecycleClaimProbeAt = new Map<string, number>();
   const getRegistry = () => registry ??= openWorkerRegistry(runtimeRoot);
+  const deliverCompletions = (parent: string, generation: number): void => {
+    deliverPendingCompletions(api, getRegistry(), parent, generation, (event) => {
+      const claim = routedCompletionClaims.get(event.runId);
+      if (!claim) return;
+      routedCompletionClaims.delete(event.runId);
+      claim.complete(boundedWorkerCompletion(event));
+    });
+  };
   const operationSnapshots = new Map<string, WorkerOperationSnapshot>();
   const clearOperationSnapshot = (toolCallId: string): void => { if (toolCallId) operationSnapshots.delete(toolCallId); };
   const operationSnapshot = (toolCallId: string): WorkerOperationSnapshot | undefined => toolCallId ? operationSnapshots.get(toolCallId) : undefined;
@@ -222,7 +254,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       observedDataVersion = workerRegistryDataVersion(getRegistry());
       recoverDeadDeliveryClaims(exactParent);
       warnUnconfirmedCompletionSends(exactParent);
-      deliverPendingCompletions(api, getRegistry(), exactParent, runtimeGeneration);
+      deliverCompletions(exactParent, runtimeGeneration);
       void Promise.resolve().then(() => reconcileActiveRuns(launchInputs, exactParent)).catch(() => {});
       void refreshCleanupInventory(exactParent, context.cwd).catch(() => {});
       if (deliveryTimer) clearInterval(deliveryTimer);
@@ -234,7 +266,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
             repaintWorkerActivity(context);
           }
           recoverDeadDeliveryClaims(exactParent);
-          deliverPendingCompletions(api, getRegistry(), exactParent, runtimeGeneration);
+          deliverCompletions(exactParent, runtimeGeneration);
           void Promise.resolve().then(() => reconcileActiveRuns(launchInputs, exactParent)).catch(() => {});
         } catch {}
       }, 1_000);
@@ -311,7 +343,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       "The parent remains sole authority for grounding, semantic acceptance, merge testing, validation, application, publication, Beads closure, and discard.",
       "worker_run constraints: Only result content is provider-visible; details remain internal."
     ],
-    parameters: WorkerRunParamsV2, executionMode: "sequential" as const,
+    parameters: WorkerRunParamsV2, exposure: "model-only" as const, executionMode: "sequential" as const,
     renderCall: (args: unknown, theme: any, context: any) => compactCall(theme, runCallLabel(args), workerRunCallOperationHint(args, renderArgumentsComplete(context))),
     renderResult: (result: AgentToolResult<any>, _options: unknown, theme: any, context: any) => {
       const details = safeResultDetails(result);
@@ -349,7 +381,12 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
           authority: { parentSessionFile, runtimeGeneration }, now: timestamp
         });
       } catch (error) { rollbackPlans(planned, parentSessionFile); throw error; }
-      for (const plan of planned) pending.set(plan.runId, { workerId: plan.workerId, runId: plan.runId, parentSessionFile, parentSessionId: context.sessionManager.getSessionId(), runtime: plan.runRuntime });
+      const parentSessionId = context.sessionManager.getSessionId();
+      for (const plan of planned) {
+        pending.set(plan.runId, { workerId: plan.workerId, runId: plan.runId, parentSessionFile, parentSessionId, runtime: plan.runRuntime });
+        const claim = claimRoutedAsyncCompletion({ piSessionId: parentSessionId, source: "worker", id: plan.runId });
+        if (claim) routedCompletionClaims.set(plan.runId, claim);
+      }
       const details = { runs: planned.map((plan) => ({ action: plan.request.action, role: plan.role, workerId: plan.workerId, runId: plan.runId, status: "queued", taskIds: plan.taskIds,
         resources: exactSandboxResources(plan.runRuntime.sandbox), completionDelivery: plan.request.completionDelivery ?? "steer", modelSelection: plan.modelSelection, ...(plan.reviewedRunId ? { reviewedRunId: plan.reviewedRunId } : {}), ...(plan.preparedId ? { preparedId: plan.preparedId } : {}) })) };
       const text = details.runs.map((item) => `queued · ${item.role} · ${item.workerId.slice(-8)}`).join("\n");
@@ -369,7 +406,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       inputJsonSchemaGuideline("worker_control", WorkerControlParamsV2), outputJsonSchemaGuideline("worker_control", RetainedToolOutputSchemas.worker_control),
       "worker_control constraints: Only result content is provider-visible; details remain internal."
     ],
-    parameters: WorkerControlParamsV2, executionMode: "sequential" as const,
+    parameters: WorkerControlParamsV2, exposure: "model-only" as const, executionMode: "sequential" as const,
     renderCall: (args: unknown, theme: any) => compactCall(theme, workerControlCallLabel(args)),
     renderResult: (result: AgentToolResult<any>, _options: unknown, theme: any) => compactResult(theme, result, "worker control"),
     execute: async (_callId: string, params: WorkerControlInputV2, signal: AbortSignal, _update: any, context: ExtensionContext): Promise<AgentToolResult<any>> => {
@@ -384,7 +421,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     description: "Test one or more local Git repository candidates against explicit target branches without modifying them. The tool revalidates candidate and target identity, constructs the requested merges or squashes in disposable views, detects ordinary Git conflicts, and returns exact prepared results for validation or integration. This tool does not run project tests or promote target refs.",
     promptSnippet: "Test repository candidates against target branches and prepare exact disposable merge results without promotion.",
     promptGuidelines: [inputJsonSchemaGuideline("worker_merge_test", WorkerMergeTestParams), outputJsonSchemaGuideline("worker_merge_test", RetainedToolOutputSchemas.worker_merge_test), "worker_merge_test use: Prepare exact merges, validate every prepared view separately, and apply only through an explicit worker_merge_apply call.", "worker_merge_test constraints: Only result content is provider-visible; details remain internal."],
-    parameters: WorkerMergeTestParams, executionMode: "sequential",
+    parameters: WorkerMergeTestParams, exposure: "model-only", executionMode: "sequential",
     renderCall: (args, theme, context) => compactCall(theme, "testing merge", mergeCallOperationHint(args, renderArgumentsComplete(context))), renderResult: (result, _options, theme) => compactResult(theme, result as any, "merge test", mergeResultOperationHint(safeResultDetails(result))),
     async execute(_id, params, signal, _update, context) {
       assertCurrentPackageGeneration();
@@ -403,7 +440,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     description: "Apply every repository in one ready and validated prepared set. A prepared set contains one to sixteen repositories that must move together. Before changing any target, the tool verifies the stored prepared results and preflights every repository. It then applies each exact prepared commit in dependency order. Applying multiple repositories is not atomic: if a later update fails, earlier updates remain applied and are reported. The tool does not resolve conflicts, run tests, push, publish, or close tasks.",
     promptSnippet: "Apply every exact repository result in one parent-validated prepared set.",
     promptGuidelines: [inputJsonSchemaGuideline("worker_merge_apply", WorkerMergeApplyParams), outputJsonSchemaGuideline("worker_merge_apply", RetainedToolOutputSchemas.worker_merge_apply), "worker_merge_apply use: Inspect diffs and run checks from every preparedPath before application. On validation failure, create a new prepared set. After partial or failed application, retry only the same preparedId; target drift requires a new worker_merge_test. Push and release remain separate parent actions.", "worker_merge_apply constraints: Only result content is provider-visible; details remain internal."],
-    parameters: WorkerMergeApplyParams, executionMode: "sequential",
+    parameters: WorkerMergeApplyParams, exposure: "model-only", executionMode: "sequential",
     renderCall: (args, theme, context) => compactCall(theme, "applying merge", preparedCallOperationHintFromArgs(args, renderArgumentsComplete(context))), renderResult: (result, _options, theme, context) => {
       const details = safeResultDetails(result);
       return compactResult(theme, result as any, "merge apply", mergeApplyResultOperationHint(details, operationSnapshot(safeToolCallId(context))));
@@ -543,11 +580,16 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     const nonce = randomUUID();
     const codeRoot = overrides.codeRoot ?? (testLaunch ? input.context.cwd : path.join(homedir(), "Code"));
     const hostRoot = path.resolve(input.paths.supervisionDir);
-    if (input.mounts.some((mount) => { const source=path.resolve(mount.source); return source===hostRoot||source.startsWith(`${hostRoot}${path.sep}`); })) throw new Error("Worker Sandbox mounts cannot expose host-only supervision state.");
-    const sandbox = planWorkerSandbox({ workerId: input.workerId, runId, creationNonce: nonce, workerRoot: input.paths.stateDir, workingDirectory: input.paths.workspaceRoot, codeRoot, mounts: input.mounts.map((mount) => ({ source: mount.source, ...(mount.readOnly ? { readOnly: true } : {}) })), resources: input.request.resources, ...(input.reviewSubjectWorkspace ? { reviewSubjectWorkspace: input.reviewSubjectWorkspace } : {}), ...(sandboxRelease ? { release: sandboxRelease } : {}) });
+    // Only trusted host code can select the private agy mode, and only for this exact planned run.
+    const personalSelection = overrides.selectManagedPersonalAgy?.({ workerId: input.workerId, runId, role: input.role });
+    const personalAgy = personalSelection === undefined ? undefined : admitManagedPersonalAgyRun({ selection: personalSelection, workerId: input.workerId, runId, role: input.role, snapshotDirectory: path.join(runInputDirectory(input.paths, runId), "agy-personal"), workspaceRoot: input.paths.workspaceRoot, runtimeRoot, codeRoot });
+    const mounts: WorkerSandboxMount[] = [...input.mounts, ...(personalAgy ? managedPersonalAgyMounts(personalAgy) : [])];
+    if (mounts.some((mount) => { const source=path.resolve(mount.source); return source===hostRoot||source.startsWith(`${hostRoot}${path.sep}`); })) throw new Error("Worker Sandbox mounts cannot expose host-only supervision state.");
+    const sandbox = planWorkerSandbox({ workerId: input.workerId, runId, creationNonce: nonce, workerRoot: input.paths.stateDir, workingDirectory: input.paths.workspaceRoot, codeRoot, mounts: mounts.map((mount) => ({ source: mount.source, ...(mount.readOnly ? { readOnly: true } : {}) })), resources: input.request.resources, ...(input.reviewSubjectWorkspace ? { reviewSubjectWorkspace: input.reviewSubjectWorkspace } : {}), ...(sandboxRelease ? { release: sandboxRelease } : {}) });
+    if (personalAgy) assertManagedPersonalAgyRelease(sandbox);
     const runtimeFingerprint = createHash("sha256").update(JSON.stringify({ imageDigest: sandbox.imageDigest, imageArchiveSha256: sandbox.imageArchiveSha256, kitSha256: sandbox.kitSha256, sbxVersion: sandbox.sbxVersion, sbxBuildCommit: sandbox.sbxBuildCommit, stagedLockSha256: sandbox.stagedLockSha256, resourceManifestSha256: sandbox.resourceManifestSha256, runtimeProvenanceSha256: sandbox.runtimeProvenanceSha256, resources: exactSandboxResources(sandbox), revisions: sandbox.revisions })).digest("hex");
     const roleInstructions = roleInstructionsFor(input.role);
-    const cacheBoundaryFingerprint = createHash("sha256").update(JSON.stringify({ runtimeFingerprint, role: input.role, modelSelection: input.modelSelection, roleInstructions, taskIds: [...input.taskIds].sort(), repositoryBaselines: input.workerRuntime.repositoryBaselines ?? [] })).digest("hex");
+    const cacheBoundaryFingerprint = createHash("sha256").update(JSON.stringify({ runtimeFingerprint, role: input.role, modelSelection: input.modelSelection, roleInstructions, taskIds: [...input.taskIds].sort(), repositoryBaselines: input.workerRuntime.repositoryBaselines ?? [], ...(personalAgy ? { personalAgy: managedPersonalAgyCacheBoundary(personalAgy) } : {}) })).digest("hex");
     if (input.workerRuntime.cacheLineage?.mode === "eligible") input.workerRuntime.cacheLineage = input.workerRuntime.cacheLineage.runtimeFingerprint && input.workerRuntime.cacheLineage.runtimeFingerprint !== cacheBoundaryFingerprint ? { version: 1, mode: "fresh", reason: "Trusted runtime, tool, role, model, assignment, or fork boundary changed; prior cache generation was retired.", hostGeneration: runId } : { ...input.workerRuntime.cacheLineage, runtimeFingerprint: cacheBoundaryFingerprint };
     const request = input.request;
     const previousRun = !input.newWorker ? getWorkerRun(getRegistry(), input.workerId, getWorker(getRegistry(), input.workerId)?.latestRunId ?? "") : undefined;
@@ -566,7 +608,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     const runRuntime: RunRuntime = { version: 4, prompt, runDir, resultFile: path.join(runDir, "result.json"), settledFile: path.join(runDir, "settled.json"), processFile: path.join(runDir, "host-process.json"), processNonce: nonce,
       sandbox, runtimeFingerprint, releaseOrdinal: sandbox.releaseOrdinal, ...(input.contextFile ? { contextFile: input.contextFile } : {}), inputs: input.workerRuntime.inputs,
       repositoryBefore: snapshotWorkerRepositories(input.paths.workspaceRoot), launchProjectCwd: path.resolve(input.context.cwd), parentSessionId: input.context.sessionManager.getSessionId(),
-      ...(input.pendingWorkSessionId ? { pendingWorkSessionId: input.pendingWorkSessionId } : {}), ...(interruptionWarnings.length ? { interruptionWarnings } : {}) };
+      ...(input.pendingWorkSessionId ? { pendingWorkSessionId: input.pendingWorkSessionId } : {}), ...(interruptionWarnings.length ? { interruptionWarnings } : {}), ...(personalAgy ? { personalAgy } : {}) };
     return { request, role: input.role, workerId: input.workerId, runId, jobId, paths: input.paths, taskIds: input.taskIds, modelSelection: input.modelSelection, ...(input.binding ? { binding: input.binding } : {}), workerRuntime: input.workerRuntime, runRuntime,
       newWorker: input.newWorker, ...(input.sessionStartLine === undefined ? {} : { sessionStartLine: input.sessionStartLine }), ...(input.expectedVersion === undefined ? {} : { expectedVersion: input.expectedVersion }), ...(input.reviewedRunId ? { reviewedRunId: input.reviewedRunId } : {}), ...(input.preparedId ? { preparedId: input.preparedId } : {}), ...(input.consumedPrepared ? { consumedPrepared: true } : {}), ...(input.operationRepositories ? { operationRepositories: input.operationRepositories } : {}) };
   }
@@ -665,8 +707,16 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       const sessionStartLine = requiredRunStartLine(run, item.runtime, sessionFile);
       const record: WorkerLaunchRecord = { workerId: worker.workerId, runId: run.runId, jobId: run.jobId!, sessionId, sessionFile, workerRoot: paths.stateDir, workspaceRoot: worker.workspaceRoot, taskIds: run.taskIds, role: worker.role, modelSelection: worker.modelSelection!, ...(worker.runtime?.cacheLineage ? { cacheLineage: worker.runtime.cacheLineage as WorkerCacheLineageRecord } : {}) };
       assertLaunchClaimOpen(item.workerId, item.runId, nonce);
+      // A selected run re-proves its exact capable release binding before any Sandbox is created.
+      if (item.runtime.personalAgy) assertManagedPersonalAgyRunBinding(item.runtime.sandbox, item.runtime.personalAgy);
       item.runtime.sandbox = await launchSideEffect(item.workerId, item.runId, nonce, () => createSandbox(sbx(), item.runtime.sandbox));
-      writeReadonlyJson(path.join(item.runtime.runDir, "sandbox-created.json"), { version: 2, workerId: item.workerId, runId: item.runId, creationNonce: item.runtime.sandbox.creationNonce, sandboxName: item.runtime.sandbox.sandboxName, sandboxId: item.runtime.sandbox.observedSandboxId, imageReference: item.runtime.sandbox.imageReference, imageDigest: item.runtime.sandbox.imageDigest, imageArchiveSha256: item.runtime.sandbox.imageArchiveSha256, kitReference: item.runtime.sandbox.kitReference, kitSha256: item.runtime.sandbox.kitSha256, sbxVersion: item.runtime.sandbox.sbxVersion, sbxBuildCommit: item.runtime.sandbox.sbxBuildCommit, createEvidenceSha256: item.runtime.sandbox.createEvidenceSha256, inspectEvidenceSha256: item.runtime.sandbox.inspectEvidenceSha256, sbxVersionEvidenceSha256: item.runtime.sandbox.sbxVersionEvidenceSha256, stagedLockSha256: item.runtime.sandbox.stagedLockSha256, runtimeProvenanceSha256: item.runtime.sandbox.runtimeProvenanceSha256, observedRuntimeSha256: item.runtime.sandbox.observedRuntimeSha256, requestedCpu: item.runtime.sandbox.requestedCpu, requestedMemoryGiB: item.runtime.sandbox.requestedMemoryGiB, observedCpu: item.runtime.sandbox.observedCpu, observedMemoryBytes: item.runtime.sandbox.observedMemoryBytes, reviewOverlay: item.runtime.sandbox.reviewOverlay, observedAt: now().toISOString() });
+      if (item.runtime.personalAgy) {
+        if (worker.role !== "work") throw new Error("Personal agy mode is only admitted for work runs.");
+        const admitted = item.runtime.personalAgy;
+        item.runtime.personalAgy = await launchSideEffect(item.workerId, item.runId, nonce, () => provisionPersonalAgy(sbx(), item.runtime.sandbox, admitted));
+        record.personalAgy = managedPersonalAgyGuestSelection(item.runtime.personalAgy);
+      }
+      writeReadonlyJson(path.join(item.runtime.runDir, "sandbox-created.json"), { version: 2, workerId: item.workerId, runId: item.runId, creationNonce: item.runtime.sandbox.creationNonce, sandboxName: item.runtime.sandbox.sandboxName, sandboxId: item.runtime.sandbox.observedSandboxId, imageReference: item.runtime.sandbox.imageReference, imageDigest: item.runtime.sandbox.imageDigest, imageArchiveSha256: item.runtime.sandbox.imageArchiveSha256, kitReference: item.runtime.sandbox.kitReference, kitSha256: item.runtime.sandbox.kitSha256, sbxVersion: item.runtime.sandbox.sbxVersion, sbxBuildCommit: item.runtime.sandbox.sbxBuildCommit, createEvidenceSha256: item.runtime.sandbox.createEvidenceSha256, inspectEvidenceSha256: item.runtime.sandbox.inspectEvidenceSha256, sbxVersionEvidenceSha256: item.runtime.sandbox.sbxVersionEvidenceSha256, stagedLockSha256: item.runtime.sandbox.stagedLockSha256, runtimeProvenanceSha256: item.runtime.sandbox.runtimeProvenanceSha256, observedRuntimeSha256: item.runtime.sandbox.observedRuntimeSha256, requestedCpu: item.runtime.sandbox.requestedCpu, requestedMemoryGiB: item.runtime.sandbox.requestedMemoryGiB, observedCpu: item.runtime.sandbox.observedCpu, observedMemoryBytes: item.runtime.sandbox.observedMemoryBytes, reviewOverlay: item.runtime.sandbox.reviewOverlay, ...(item.runtime.personalAgy && !isLiveRuntime(item.runtime.personalAgy) ? { personalAgyFixtureSha256: item.runtime.personalAgy.fixtureSha256, personalAgyProvisionEvidenceSha256: item.runtime.personalAgy.provisionEvidenceSha256 } : {}), ...(item.runtime.personalAgy && isLiveRuntime(item.runtime.personalAgy) ? { personalAgyMode: item.runtime.personalAgy.mode, personalAgyReadFixtureSha256: item.runtime.personalAgy.readFixtureSha256, personalAgySourceManifestSha256: item.runtime.personalAgy.source.manifestSha256, personalAgyProvisionGeneration: item.runtime.personalAgy.provisionGeneration, personalAgyProvisionEvidenceSha256: item.runtime.personalAgy.provisionEvidenceSha256 } : {}), observedAt: now().toISOString() });
       assertLaunchClaimOpen(item.workerId, item.runId, nonce);
       persistClaimedRuntime(item.runtime, item.workerId, item.runId, "launch", nonce); assertLaunchClaimOpen(item.workerId, item.runId, nonce);
       assertLaunchClaimOpen(item.workerId, item.runId, nonce);
@@ -866,14 +916,14 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
         const storageErrors: Array<{ scope: "run" | "repositories" | "artifacts"; message: string }> = [{ scope: "run", message: `Worker storage policy violation after exact Sandbox absence was proven: ${sanitizeError(storageError)}` }];
         const sessionEndLine = bestEffortSessionEndLine(worker.sessionFile, storageErrors, run.sessionStartLine);
         finalizeClaimedWorkerRun(getRegistry(), { parentSessionFile: worker.parentSessionFile, workerId, runId, claimKind: "settlement", claimNonce: nonce, outcome: "failed", outcomeSource: "system", summary: "Worker result evidence was retained, but the run failed trusted storage-policy validation after containment.", artifacts, errors: storageErrors, sessionEndLine, settledAt: now().toISOString() });
-        if (currentContext?.sessionManager.getSessionFile() && realpathOrResolve(currentContext.sessionManager.getSessionFile()!) === worker.parentSessionFile) deliverPendingCompletions(api, getRegistry(), worker.parentSessionFile, runtimeGeneration);
+        if (currentContext?.sessionManager.getSessionFile() && realpathOrResolve(currentContext.sessionManager.getSessionFile()!) === worker.parentSessionFile) deliverCompletions(worker.parentSessionFile, runtimeGeneration);
         return false;
       }
       const inventory = inventoryWorkerRepositories({ workspaceRoot: worker.workspaceRoot, workerId, runId, reported, before: runtime.repositoryBefore });
       errors.push(...inventory.errors.map((message) => ({ scope: "repositories" as const, message: sanitizeError(message) })));
       const sessionEndLine = bestEffortSessionEndLine(worker.sessionFile, errors, run.sessionStartLine);
       finalizeClaimedWorkerRun(getRegistry(), { parentSessionFile: worker.parentSessionFile, workerId, runId, claimKind: "settlement", claimNonce: nonce, outcome, outcomeSource, summary: summary.slice(0, 2048), ...(question ? { question } : {}), repositories: inventory.repositories, artifacts, errors, sessionEndLine, settledAt: now().toISOString() });
-      if (currentContext?.sessionManager.getSessionFile() && realpathOrResolve(currentContext.sessionManager.getSessionFile()!) === worker.parentSessionFile) deliverPendingCompletions(api, getRegistry(), worker.parentSessionFile, runtimeGeneration);
+      if (currentContext?.sessionManager.getSessionFile() && realpathOrResolve(currentContext.sessionManager.getSessionFile()!) === worker.parentSessionFile) deliverCompletions(worker.parentSessionFile, runtimeGeneration);
     } catch (error) {
       const message = sanitizeError(error);
       if (!containmentProven || error instanceof WorkerHostIdentityError || error instanceof WorkerContainmentError) {
@@ -893,7 +943,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
           artifacts: accepted?.result.artifacts ?? [], errors: fallbackErrors,
           sessionEndLine, settledAt: now().toISOString()
         });
-        if (currentContext?.sessionManager.getSessionFile() && realpathOrResolve(currentContext.sessionManager.getSessionFile()!) === worker.parentSessionFile) deliverPendingCompletions(api, getRegistry(), worker.parentSessionFile, runtimeGeneration);
+        if (currentContext?.sessionManager.getSessionFile() && realpathOrResolve(currentContext.sessionManager.getSessionFile()!) === worker.parentSessionFile) deliverCompletions(worker.parentSessionFile, runtimeGeneration);
       } else {
         const current = getWorker(getRegistry(), workerId); const currentRun = current && getWorkerRun(getRegistry(), workerId, runId);
         if (current && currentRun) deliverRecovery(current, currentRun, `${message} (settlement attempt ${attempts}/3)`);
@@ -972,13 +1022,13 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       const acceptedWithoutSettlement = readAcceptedResultForRun(runtime, workerId, runId);
       if (acceptedWithoutSettlement) {
         finalizeAcceptedCancellation(worker, run, runtime, nonce, acceptedWithoutSettlement);
-        active.delete(workerId); deliverPendingCompletions(api, getRegistry(), worker.parentSessionFile, runtimeGeneration);
+        active.delete(workerId); deliverCompletions(worker.parentSessionFile, runtimeGeneration);
         return "not_active";
       }
       const errors: Array<{ scope: "run" | "repositories" | "artifacts"; message: string }> = [];
       const sessionEndLine = bestEffortSessionEndLine(worker.sessionFile, errors, run.sessionStartLine === undefined ? undefined : run.sessionStartLine - 1);
       finalizeClaimedWorkerRun(getRegistry(), { parentSessionFile: worker.parentSessionFile, workerId, runId, claimKind: "cancellation", claimNonce: nonce, outcome: "cancelled", outcomeSource: "system", summary: "Worker run was cancelled by its parent.", ...(errors.length ? { errors } : {}), sessionEndLine, settledAt: now().toISOString() });
-      active.delete(workerId); deliverPendingCompletions(api, getRegistry(), worker.parentSessionFile, runtimeGeneration); return "cancelled";
+      active.delete(workerId); deliverCompletions(worker.parentSessionFile, runtimeGeneration); return "cancelled";
     } catch (error) {
       if (operationAdmission) { endLifecycleAdmission(operationAdmission, nonce); operationAdmission = undefined; }
       releaseWorkerRunClaim(getRegistry(), workerId, runId, "cancellation", nonce); recordRecovery(workerId, runId, error); throw error;
@@ -1936,15 +1986,41 @@ function sessionDeliveryIds(context: ExtensionContext): string[] {
   } catch {}
   return [...ids];
 }
-function deliverPendingCompletions(api: ExtensionAPI, registry: WorkerRegistry, parent: string, generation: number): void {
+function boundedWorkerCompletion(event: WorkerCompletionEvent): Readonly<Record<string, unknown>> {
+  return {
+    event: event.event,
+    workerId: event.workerId,
+    runId: event.runId,
+    role: event.role,
+    outcome: event.outcome,
+    outcomeSource: event.outcomeSource,
+    ...(event.summary ? { summary: event.summary.slice(0, 2_048) } : {}),
+    ...(event.question ? { question: event.question.slice(0, 2_048) } : {}),
+    repositoryCount: event.repositoryCount,
+    artifactCount: event.artifactCount,
+    ...(event.errors?.length ? {
+      errors: event.errors.slice(0, 8).map((error) => ({ scope: error.scope, message: error.message.slice(0, 1_000) })),
+      additionalErrorCount: Math.max(0, event.errors.length - 8)
+    } : {})
+  };
+}
+
+function deliverPendingCompletions(
+  api: ExtensionAPI,
+  registry: WorkerRegistry,
+  parent: string,
+  generation: number,
+  routed?: (event: WorkerCompletionEvent) => void
+): void {
   for (const delivery of pendingWorkerDeliveries(registry, parent)) {
     if (!claimWorkerDelivery(registry, delivery.deliveryId, parent, generation)) continue;
     const worker = getWorker(registry, delivery.workerId); const run = getWorkerRun(registry, delivery.workerId, delivery.runId);
     if (!worker || !run?.outcome || !run.outcomeSource) { releaseWorkerDeliveryClaim(registry, delivery.deliveryId, generation); continue; }
-    const event = { event: "worker_settled", workerId: worker.workerId, runId: run.runId, role: worker.role, outcome: run.outcome, outcomeSource: run.outcomeSource, ...(run.summary ? { summary: run.summary } : {}), ...(run.question ? { question: run.question } : {}), repositoryCount: run.repositories.length, artifactCount: run.artifacts.length, ...(run.errors.length ? { errors: run.errors } : {}) };
+    const event: WorkerCompletionEvent = { event: "worker_settled", workerId: worker.workerId, runId: run.runId, role: worker.role, outcome: run.outcome, outcomeSource: run.outcomeSource, ...(run.summary ? { summary: run.summary } : {}), ...(run.question ? { question: run.question } : {}), repositoryCount: run.repositories.length, artifactCount: run.artifacts.length, ...(run.errors.length ? { errors: run.errors } : {}) };
     // Persist the send boundary first. A crash or exception after this CAS is
     // ambiguous and must never cause an automatic duplicate notification.
     if (!markWorkerDeliverySendStarted(registry, delivery.deliveryId, generation, new Date().toISOString())) continue;
+    try { routed?.(event); } catch { /* Exact ACP routing is observational and cannot roll back durable settlement. */ }
     try { api.sendMessage({ customType: "worker-run", content: JSON.stringify(event), display: true, details: { ...event, deliveryId: delivery.deliveryId } }, { triggerTurn: true, deliverAs: delivery.completionDelivery }); }
     catch { /* send started: leave the unconfirmed attempt visible and do not replay */ }
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,7 +9,10 @@ import { fileURLToPath } from "node:url";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
-import { registerWorkerExtension } from "../extensions/worker/index.js";
+import { registerWorkerExtension, type WorkerExtensionDependencies } from "../extensions/worker/index.js";
+import { isLiveRuntime, type ManagedPersonalAgyAnyRunRuntime, type ManagedPersonalAgyHostSelection, type ManagedPersonalAgyLiveRunRuntime, type ManagedPersonalAgySelector } from "../extensions/worker/agy-personal.js";
+import { parseManagedPersonalAgyGuestSelection } from "../extensions/_shared/agy-personal-contract.js";
+import type { WorkerSandboxReference } from "../extensions/worker/sandbox.js";
 import { createWorkerAndRun, getWorker, getWorkerRun, listWorkers, openWorkerRegistry, registerParentRuntime, storePreparedSet } from "../extensions/worker/registry.js";
 import type { ManagedAsyncJobHandle, JobMeta } from "../extensions/async-shell/index.js";
 import { asyncJobProcessStartToken } from "../extensions/_shared/async-job.js";
@@ -18,13 +21,17 @@ import { RetainedToolOutputSchemas } from "../extensions/_shared/tool-output.js"
 import { prepareWorkerMerges } from "../extensions/worker/merge.js";
 import { loadCleanupSnapshot, planSettledWorkerHostLogs, removeCompletedPreparedAuditFilesystem } from "../extensions/worker/cleanup.js";
 import { extensionToolContext } from "./fixtures/extension-tool-context.js";
+import { SYNTHETIC_READ_TEXT, liveTrialSelection, packagingBaseCapability, packagingReleaseCapability, personalAgyRelease, writeFakeSealedSource, writeLiveReadFixture, writeSyntheticAgyFixture } from "./fixtures/agy-personal-fixture.js";
+import { verifiedPersonalAgyEnvironment, workerRuntimeProvenance } from "../extensions/worker/runner.js";
+
+const observed = (reference: any) => ({ ...reference, observedRuntimeSha256: reference.runtimeProvenanceSha256, inspectEvidenceSha256: "1".repeat(64), sbxVersionEvidenceSha256: "2".repeat(64) });
 
 const model = (provider: string, id: string) => ({ id, name: id, provider, api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 }) as Model<Api>;
 
 type Launch = { record: any; runtime: any; resolve(job: JobMeta): void; handle: ManagedAsyncJobHandle; job(status: JobMeta["status"], exitCode?: number): JobMeta };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function fixture(options: { launchThrows?: boolean; mountThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferSandbox?: boolean; sandboxRelease?: any; tui?: boolean; cleanupHostLogRaceOnce?: boolean; discardRootFailsOnce?: boolean; preparedAuditDeleteFailsOnce?: boolean; preparedAuditClaimDeleteFailsOnce?: boolean; beadsStatus?: "closed" | "open" | "unavailable" } = {}) {
+async function fixture(options: { extraDependencies?: Partial<WorkerExtensionDependencies>; launchThrows?: boolean; mountThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferSandbox?: boolean; sandboxRelease?: any; tui?: boolean; cleanupHostLogRaceOnce?: boolean; discardRootFailsOnce?: boolean; preparedAuditDeleteFailsOnce?: boolean; preparedAuditClaimDeleteFailsOnce?: boolean; beadsStatus?: "closed" | "open" | "unavailable" } = {}) {
   const root = realpathSync(await mkdtemp(path.join(tmpdir(), "pi-worker-v2-lifecycle-")));
   const runtimeRoot = path.join(root, "runtime"); const workersRoot = path.join(runtimeRoot, "workers"); mkdirSync(workersRoot, { recursive: true });
   const bdPath = path.join(root, "bd"); const beadsStatus = options.beadsStatus ?? "closed";
@@ -38,7 +45,7 @@ const a=process.argv.slice(2);if(a[0]==='where')console.log(JSON.stringify({pref
   const baseContext = extensionToolContext({ cwd: root, hasUI: options.tui ?? false, mode: options.tui ? "tui" : "rpc", sessionManager: session, modelRegistry: { hasConfiguredAuth: () => true, getAll: () => [model("openai-codex", "gpt-5.6-sol"), model("anthropic", "claude-opus-5-5")] }, thinkingLevel: "xhigh", isIdle: () => true, hasPendingMessages: () => false, ui: { notify(message: string) { notifications.push(message); } } } as unknown as ExtensionContext);
   const dependencies = {
     runtimeRoot, roots: { stateRoot: workersRoot, workspaceRoot: workersRoot }, codeRoot: root, preparedRoot: path.join(runtimeRoot, "prepared"), targetRoot: root, bdPath, sbxPath: "/fake/sbx", ...(options.sandboxRelease ? { sandboxRelease: options.sandboxRelease } : {}), random, now: () => new Date(`2026-01-01T00:00:${String(counter).padStart(2, "0")}.000Z`),
-    waitForHostIdentity: async () => {}, cancellationResultGraceMs: 20, cancellationEofGraceMs: 20,
+    waitForHostIdentity: async () => {}, cancellationResultGraceMs: 20, cancellationEofGraceMs: 20, ...(options.extraDependencies ?? {}),
     observeCleanupAnnouncement: (announcement: Promise<void>) => { cleanupAnnouncements.push(announcement); },
     ...(options.discardRootFailsOnce ? { beforeDiscardRootClaim: () => { if (discardRootFailures++ === 0) throw new Error("injected root claim failure"); } } : {}),
     ...(options.cleanupHostLogRaceOnce ? { cleanupHostLogs: (registry: any, worker: any) => { const plan = planSettledWorkerHostLogs(registry, worker, path.join(runtimeRoot, "worker-host-jobs")); if (cleanupHostLogRaces++ === 0) { const appeared = path.join(root, "appeared-after-host-log-preflight"); mkdirSync(appeared, { recursive: true }); return { ...plan, absent: [...plan.absent, appeared] }; } return plan; } } : {}),
@@ -693,4 +700,246 @@ test("other-session aggregate completing exactly on page ten is not marked parti
 
 test("changed scan roots invalidate and consume their one-use cursor",async()=>{
  const f=await fixture({beadsStatus:"closed"});try{const old=new Date("2025-12-20T00:00:00.000Z");for(let index=0;index<40;index+=1){const root=path.join(f.workersRoot,`worker_20251221000000_${index.toString(16).padStart(8,"0")}`);mkdirSync(root,{recursive:true});utimesSync(root,old,old);}const first=await f.call("worker_control",{action:"cleanup_inventory",allSessions:true,limit:32}) as any,token=first.details.inventory.nextCursor;assert.match(token,/^cleanup_scan_/);mkdirSync(path.join(f.workersRoot,"ordinary-new-entry"));utimesSync(f.workersRoot,new Date("2026-01-02T00:00:00.000Z"),new Date("2026-01-02T00:00:00.000Z"));await assert.rejects(()=>f.call("worker_control",{action:"cleanup_inventory",allSessions:true,limit:32,cursor:token}),/invalidated/);const db=f.registry(),row=db.database.prepare("SELECT consumed_at FROM cleanup_scan_cursors WHERE token=?").get(token) as {consumed_at:string|null};assert.ok(row.consumed_at);db.close();}finally{await f.close();}
+});
+
+function agyPersonalSnapshots(root: string): string[] {
+  const found: string[] = []; const stack = [root];
+  while (stack.length) { const current = stack.pop()!; for (const name of readdirSync(current)) { const child = path.join(current, name); const info = lstatSync(child); if (!info.isDirectory() || info.isSymbolicLink()) continue; if (name === "agy-personal") found.push(child); else stack.push(child); } }
+  return found;
+}
+
+test("legacy capability-absent default release stays unchanged and cannot be selected", async () => {
+  const f = await fixture({ sandboxRelease: personalAgyRelease({ capable: false }), extraDependencies: { selectManagedPersonalAgy: () => undefined } });
+  try {
+    receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "legacy default" }] }));
+    await f.event("turn_end"); await waitFor(() => f.launches.length === 1);
+    const launch = f.launches[0]!;
+    assert.equal(Object.hasOwn(launch.runtime.sandbox, "capabilities"), false, "legacy reference carries no capability field");
+    assert.equal(Object.hasOwn(workerRuntimeProvenance(observed(launch.runtime.sandbox)), "capabilities"), false, "legacy host provenance and hello keep their exact prior shape");
+    assert.equal(launch.record.personalAgy, undefined); assert.equal(launch.runtime.personalAgy, undefined);
+    assert.deepEqual(agyPersonalSnapshots(f.workersRoot), []);
+  } finally { await f.close(); }
+});
+
+test("capable release: an unselected run stays inert while only the host-selected exact work run is admitted", async () => {
+  const fixtureRoot = realpathSync(await mkdtemp(path.join(tmpdir(), "pi-agy-host-fixture-")));
+  const synthetic = writeSyntheticAgyFixture(path.join(fixtureRoot, "fixture"), { cli: true });
+  const asked: Array<{ workerId: string; runId: string; role: string }> = []; const provisioned: any[] = []; let selectNext = false;
+  const f = await fixture({ sandboxRelease: personalAgyRelease(), extraDependencies: {
+    selectManagedPersonalAgy: (run: { workerId: string; runId: string; role: string }) => { asked.push(run); if (!selectNext) return undefined; selectNext = false; return { version: 1, mode: "personal-free-synthetic", workerId: run.workerId, runId: run.runId, fixture: synthetic }; },
+    provisionManagedPersonalAgy: (_sbx: string, reference: any, runtime: any) => { provisioned.push({ reference, runtime }); assert.equal(reference.mounts.some((mount: any) => mount.source === runtime.snapshot && mount.readOnly === true), true); return { ...runtime, provisionEvidenceSha256: "9".repeat(64) }; }
+  } });
+  try {
+    const plain = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "default" }] }));
+    await f.event("turn_end"); await waitFor(() => f.launches.length === 1);
+    assert.equal(f.launches[0]!.record.personalAgy, undefined, "default work run has no personal agy selection");
+    assert.equal(f.launches[0]!.runtime.personalAgy, undefined);
+    assert.equal(provisioned.length, 0);
+    assert.deepEqual(agyPersonalSnapshots(f.workersRoot), [], "unselected capable run receives no credential fixture mount");
+    assert.deepEqual(f.launches[0]!.runtime.sandbox.capabilities, { agy: packagingReleaseCapability() }, "the reference carries the complete validated release capability");
+    assert.deepEqual(workerRuntimeProvenance(observed(f.launches[0]!.runtime.sandbox)).capabilities, { agy: packagingReleaseCapability() }, "host launch provenance carries it to the runtime hello");
+    selectNext = true;
+    const selected = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "selected" }] }));
+    await f.event("turn_end"); await waitFor(() => f.launches.length === 2);
+    assert.deepEqual(asked.map((item) => [item.workerId, item.runId, item.role]), [[plain.workerId, plain.runId, "work"], [selected.workerId, selected.runId, "work"]]);
+    const launch = f.launches[1]!;
+    const admitted = launch.runtime.personalAgy;
+    assert.equal(admitted.workerId, selected.workerId); assert.equal(admitted.runId, selected.runId);
+    assert.equal(admitted.snapshot, path.join(realpathSync(path.join(f.workersRoot, selected.workerId, "guest")), "run-inputs", selected.runId, "agy-personal"));
+    assert.deepEqual(admitted.files, Object.fromEntries(Object.entries(synthetic.files).sort(([a], [b]) => a.localeCompare(b))));
+    assert.equal(admitted.provisionEvidenceSha256, "9".repeat(64));
+    assert.equal(readFileSync(path.join(admitted.snapshot, "read", "synthetic.txt"), "utf8"), SYNTHETIC_READ_TEXT);
+    assert.equal(lstatSync(path.join(admitted.snapshot, "keyring", "unlock")).mode & 0o777, 0o400);
+    assert.equal(launch.runtime.sandbox.mounts.filter((mount: any) => mount.source === admitted.snapshot && mount.readOnly === true).length, 1);
+    assert.equal(provisioned.length, 1); assert.equal(provisioned[0].reference.runId, selected.runId);
+    const guest = launch.record.personalAgy;
+    assert.deepEqual({ workerId: guest.workerId, runId: guest.runId, model: guest.model, catalog: guest.catalog, readFiles: guest.readFiles }, { workerId: selected.workerId, runId: selected.runId, model: "gemini-4-hydrogen", catalog: ["read_many"], readFiles: ["/var/lib/pi-agy-personal/read/synthetic.txt"] });
+    assert.equal(JSON.parse(verifiedPersonalAgyEnvironment(launch.record, launch.runtime.sandbox)).provisionEvidenceSha256, "9".repeat(64));
+    assert.throws(() => verifiedPersonalAgyEnvironment({ ...launch.record, runId: plain.runId }, launch.runtime.sandbox), /exact attested capable work Sandbox/);
+    assert.throws(() => verifiedPersonalAgyEnvironment(launch.record, { ...launch.runtime.sandbox, extensionPaths: ["/opt/pi-tools/extensions/worker/runtime.ts"] }), /adapter attested exactly once and last/);
+    const withoutCapability = { ...launch.runtime.sandbox }; delete withoutCapability.capabilities;
+    assert.throws(() => verifiedPersonalAgyEnvironment(launch.record, withoutCapability), /without an exact agy capability record/, "adapter presence alone never carries the selection");
+    assert.throws(() => verifiedPersonalAgyEnvironment(launch.record, { ...launch.runtime.sandbox, capabilities: { agy: { ...packagingReleaseCapability(), sha256: "0".repeat(64) } } }), /sha256 does not match/);
+    const created = JSON.parse(readFileSync(path.join(launch.runtime.runDir, "sandbox-created.json"), "utf8"));
+    assert.equal(created.personalAgyFixtureSha256, admitted.fixtureSha256); assert.equal(created.personalAgyProvisionEvidenceSha256, "9".repeat(64));
+    assert.equal(JSON.stringify(launch.record).includes("synthetic-unlock-v1"), false, "fixture contents never enter launch metadata");
+  } finally { await f.close(); rmSync(fixtureRoot, { recursive: true, force: true }); }
+});
+
+test("invalid personal agy admission fails before any Sandbox or durable run", async () => {
+  const fixtureRoot = realpathSync(await mkdtemp(path.join(tmpdir(), "pi-agy-host-invalid-")));
+  const synthetic = writeSyntheticAgyFixture(path.join(fixtureRoot, "fixture"));
+  const extra = writeSyntheticAgyFixture(path.join(fixtureRoot, "extra"), { extra: { "read/unlisted.txt": "not pinned\n" } });
+  const exact = (run: any) => ({ version: 1, mode: "personal-free-synthetic", workerId: run.workerId, runId: run.runId, fixture: synthetic });
+  const { capabilityManifestSha256: _m, nativePackageLockSha256: _n, installedPackageLockSha256: _i, ...baseOnly } = packagingReleaseCapability();
+  const { installedPackageLockSha256: _missing, ...withoutInstalledLock } = packagingReleaseCapability();
+  assert.deepEqual(baseOnly, packagingBaseCapability());
+  const cases: Array<{ name: string; release?: any; select: (run: any) => any; error: RegExp }> = [
+    { name: "other run", select: (run) => ({ version: 1, mode: "personal-free-synthetic", workerId: run.workerId, runId: "run_20260101000000_other", fixture: synthetic }), error: /exact planned run/ },
+    { name: "model argument", select: (run) => ({ version: 1, mode: "personal-free-synthetic", workerId: run.workerId, runId: run.runId, fixture: synthetic, model: "gemini-other" }), error: /exact version 1 synthetic host selection/ },
+    { name: "legacy release selected", release: personalAgyRelease({ capable: false }), select: exact, error: /not an exact agy-capable release/ },
+    { name: "adapter without capability", release: personalAgyRelease({ capabilities: undefined }), select: exact, error: /without an exact agy capability record/ },
+    { name: "base-only release capability", release: personalAgyRelease({ capabilities: { agy: baseOnly } }), select: exact, error: /three evidence digests/ },
+    { name: "missing release evidence digest", release: personalAgyRelease({ capabilities: { agy: withoutInstalledLock } }), select: exact, error: /three evidence digests/ },
+    { name: "wrong nested package", release: personalAgyRelease({ capabilities: { agy: { ...packagingReleaseCapability(), nativePackages: ["gnome-keyring", "dbus-daemon", "dbus-bin", "bubblewrap"] } } }), select: exact, error: /nativePackages does not match/ },
+    { name: "wrong nested tool", release: personalAgyRelease({ capabilities: { agy: { ...packagingReleaseCapability(), requiredTools: ["agy", "bwrap"] } } }), select: exact, error: /requiredTools does not match/ },
+    { name: "manifest evidence drift", release: personalAgyRelease({ capabilities: { agy: { ...packagingReleaseCapability(), capabilityManifestSha256: "0".repeat(64) } } }), select: exact, error: /manifest digest does not match/ },
+    { name: "extra capability", release: personalAgyRelease({ capabilities: { agy: packagingReleaseCapability(), other: {} } }), select: exact, error: /exactly agy/ },
+    { name: "generic ACP also attested", release: personalAgyRelease({ extensionPaths: ["/opt/pi-tools/extensions/worker/runtime.ts", "/opt/pi-tools/extensions/acp-agent/index.ts", "/opt/pi-agent-config/node_modules/@akoumjian/pi-tools/extensions/acp-agent/managed-personal.ts"] }), select: exact, error: /adapter attested exactly once and last/ },
+    { name: "lookalike adapter", release: personalAgyRelease({ extensionPaths: ["/opt/pi-tools/extensions/worker/runtime.ts", "/opt/other/extensions/acp-agent/managed-personal.ts"] }), select: exact, error: /adapter attested exactly once and last/ },
+    { name: "malformed capable release, unselected", release: personalAgyRelease({ capabilities: { agy: baseOnly } }), select: () => undefined, error: /three evidence digests/ },
+    { name: "unpinned file", select: (run) => ({ version: 1, mode: "personal-free-synthetic", workerId: run.workerId, runId: run.runId, fixture: extra }), error: /unlisted file/ },
+    { name: "digest drift", select: (run) => ({ version: 1, mode: "personal-free-synthetic", workerId: run.workerId, runId: run.runId, fixture: { path: synthetic.path, files: { ...synthetic.files, "read/synthetic.txt": "0".repeat(64) } } }), error: /digest mismatch/ }
+  ];
+  try {
+    for (const entry of cases) {
+      const f = await fixture({ sandboxRelease: entry.release ?? personalAgyRelease(), extraDependencies: { selectManagedPersonalAgy: entry.select } });
+      try {
+        await assert.rejects(f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: entry.name }] }), entry.error, entry.name);
+        await f.event("turn_end");
+        assert.deepEqual(f.created, [], entry.name); assert.deepEqual(f.launches, [], entry.name);
+        const db = f.registry(); assert.equal(Number((db.database.prepare("SELECT COUNT(*) AS count FROM runs").get() as any).count), 0, entry.name); db.close();
+        assert.deepEqual(agyPersonalSnapshots(f.workersRoot), [], entry.name);
+      } finally { await f.close(); }
+    }
+  } finally { rmSync(fixtureRoot, { recursive: true, force: true }); }
+});
+
+test("personal agy guest provisioning failure fails the selected run closed without launching", async () => {
+  const fixtureRoot = realpathSync(await mkdtemp(path.join(tmpdir(), "pi-agy-host-provision-")));
+  const synthetic = writeSyntheticAgyFixture(path.join(fixtureRoot, "fixture"));
+  const f = await fixture({ sandboxRelease: personalAgyRelease(), extraDependencies: {
+    selectManagedPersonalAgy: (run: any) => ({ version: 1, mode: "personal-free-synthetic", workerId: run.workerId, runId: run.runId, fixture: synthetic }),
+    provisionManagedPersonalAgy: () => { throw new Error("Personal agy guest provisioning returned unexpected evidence."); }
+  } });
+  try {
+    const selected = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "provision failure" }] }));
+    await f.event("turn_end");
+    await waitFor(() => { const db = f.registry(); const run = getWorkerRun(db, selected.workerId, selected.runId); db.close(); return run?.status === "settled"; });
+    const db = f.registry(); const run = getWorkerRun(db, selected.workerId, selected.runId)!; db.close();
+    assert.equal(run.outcome, "failed"); assert.equal(run.outcomeSource, "system");
+    assert.match(JSON.stringify(run.errors), /guest provisioning returned unexpected evidence/);
+    assert.deepEqual(f.launches, []); assert.deepEqual(f.created, [selected.runId]); assert.equal(f.removed.includes(selected.runId), true);
+  } finally { await f.close(); rmSync(fixtureRoot, { recursive: true, force: true }); }
+});
+
+function liveInputs(prefix: string) {
+  const root = realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
+  const canary = `CANARY-${root.slice(-6)}-${Date.now()}`;
+  const source = path.join(root, "operator", "agy-test-account"); mkdirSync(path.dirname(source), { mode: 0o700 });
+  writeFakeSealedSource(source, canary);
+  return { root, source, canary, read: writeLiveReadFixture(path.join(root, "read-fixture")) };
+}
+
+type PersonalAgyDependencies = Pick<WorkerExtensionDependencies, "selectManagedPersonalAgy" | "provisionManagedPersonalAgy">;
+const LIVE_GENERATION = "0f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b";
+
+/** Typed provisioning stub for the exported dependency seam: only a live-trial admission may reach it. */
+function liveProvision(onProvision?: (reference: WorkerSandboxReference, runtime: ManagedPersonalAgyLiveRunRuntime) => void | Promise<void>): NonNullable<PersonalAgyDependencies["provisionManagedPersonalAgy"]> {
+  return async (_sbx, reference, runtime) => {
+    if (!isLiveRuntime(runtime)) throw new Error("Expected the live-trial admission.");
+    await onProvision?.(reference, runtime);
+    return { ...runtime, provisionGeneration: LIVE_GENERATION, provisionEvidenceSha256: "9".repeat(64) };
+  };
+}
+
+test("live trial: the dedicated source is mounted read-only beside a synthetic-only snapshot, with no credential bytes on the host", async () => {
+  const live = liveInputs("pi-live-mount-host-");
+  const provisionedMounts: WorkerSandboxReference["mounts"][] = [];
+  // The exact opt-in a typed host integrator writes: the exported selector returns the live-trial selection.
+  const dependencies = {
+    selectManagedPersonalAgy: (run) => liveTrialSelection(run, live.source, live.read),
+    provisionManagedPersonalAgy: liveProvision((reference) => { provisionedMounts.push(structuredClone(reference.mounts)); })
+  } satisfies PersonalAgyDependencies;
+  const f = await fixture({ sandboxRelease: personalAgyRelease(), extraDependencies: dependencies });
+  try {
+    const selected = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "live trial" }] }));
+    await f.event("turn_end"); await waitFor(() => f.launches.length === 1);
+    const launch = f.launches[0]!;
+    const admitted: ManagedPersonalAgyAnyRunRuntime | undefined = launch.runtime.personalAgy;
+    assert.ok(admitted && isLiveRuntime(admitted), "the typed live selection reaches live-trial admission");
+    assert.equal(admitted.mode, "personal-free-live-trial");
+    assert.equal(admitted.source.root, live.source);
+    const sandbox: WorkerSandboxReference = launch.runtime.sandbox;
+    const snapshot = path.join(realpathSync(path.join(f.workersRoot, selected.workerId, "guest")), "run-inputs", selected.runId, "agy-personal");
+    assert.equal(admitted.readSnapshot, snapshot);
+    assert.deepEqual(agyPersonalSnapshots(f.workersRoot), [snapshot]);
+    const copied: string[] = []; const walk = (dir: string, prefix = "") => { for (const name of readdirSync(dir)) { const child = path.join(dir, name); if (lstatSync(child).isDirectory()) walk(child, `${prefix}${name}/`); else copied.push(`${prefix}${name}`); } }; walk(snapshot);
+    assert.deepEqual(copied.sort(), ["SYNTHETIC_ONLY", "read/synthetic.txt"], "host run inputs receive only the synthetic read fixture");
+    for (const source of [snapshot, live.source]) assert.equal(sandbox.mounts.filter((mount) => mount.source === source && mount.readOnly === true).length, 1, source);
+    assert.equal(sandbox.mounts.some((mount) => mount.source === live.source && mount.readOnly !== true), false);
+    assert.equal(provisionedMounts.length, 1);
+    assert.deepEqual(provisionedMounts[0], sandbox.mounts, "provisioning saw the exact bound Sandbox mounts");
+    const guest = parseManagedPersonalAgyGuestSelection(JSON.stringify(launch.record.personalAgy));
+    assert.ok(guest.mode === "personal-free-live-trial", "the launch record carries the typed live guest selection");
+    assert.deepEqual([guest.runId, guest.model, guest.catalog, guest.readFiles, guest.provisionGeneration, guest.sourceManifestSha256], [selected.runId, "gemini-4-hydrogen", ["read_many"], ["/var/lib/pi-agy-personal/read/synthetic.txt"], LIVE_GENERATION, admitted.source.manifestSha256]);
+    assert.equal(guest.readFiles.some((file) => file.includes("keyring") || file.includes("antigravity-cli")), false, "the credential copies are never Pi read targets");
+    assert.equal(JSON.parse(verifiedPersonalAgyEnvironment(launch.record, launch.runtime.sandbox)).mode, "personal-free-live-trial");
+    const created = JSON.parse(readFileSync(path.join(launch.runtime.runDir, "sandbox-created.json"), "utf8"));
+    assert.deepEqual([created.personalAgyMode, created.personalAgySourceManifestSha256, created.personalAgyProvisionGeneration, created.personalAgyFixtureSha256], ["personal-free-live-trial", admitted.source.manifestSha256, LIVE_GENERATION, undefined]);
+    const hostText = [JSON.stringify(launch.record), JSON.stringify(launch.runtime), ...filesUnderRoot(f.workersRoot).map((file) => readFileSync(file).toString("latin1"))].join("\n");
+    assert.equal(hostText.includes(live.canary), false, "no credential bytes in host run inputs, metadata, logs, or receipts");
+  } finally { await f.close(); rmSync(live.root, { recursive: true, force: true }); }
+});
+
+function filesUnderRoot(root: string): string[] {
+  const found: string[] = []; const stack = [root];
+  while (stack.length) { const current = stack.pop()!; let names: string[]; try { names = readdirSync(current); } catch { continue; } for (const name of names) { const child = path.join(current, name); const info = lstatSync(child); if (info.isDirectory()) stack.push(child); else if (info.isFile() && info.size < 4 * 1024 * 1024) found.push(child); } }
+  return found;
+}
+
+test("live trial refusals fail before any Sandbox or durable run", async () => {
+  const live = liveInputs("pi-live-mount-invalid-");
+  const writable = path.join(live.root, "writable"); writeFakeSealedSource(writable, live.canary); chmodSync(writable, 0o770);
+  const cases: Array<{ name: string; release?: unknown; select: ManagedPersonalAgySelector; error: RegExp }> = [
+    // Deliberately malformed host input: the runtime must refuse what the exported type already forbids.
+    { name: "missing live intent", select: (run) => { const { liveTrial: _omitted, ...rest } = liveTrialSelection(run, live.source, live.read); return rest as unknown as ManagedPersonalAgyHostSelection; }, error: /exact version 1 host selection/ },
+    { name: "other run", select: (run) => liveTrialSelection({ ...run, runId: "run_20260101000000_other" }, live.source, live.read), error: /exact planned run/ },
+    { name: "writable source", select: (run) => liveTrialSelection(run, writable, live.read), error: /must be private/ },
+    { name: "legacy release", release: personalAgyRelease({ capable: false }), select: (run) => liveTrialSelection(run, live.source, live.read), error: /not an exact agy-capable release/ }
+  ];
+  try {
+    for (const entry of cases) {
+      const f = await fixture({ sandboxRelease: entry.release ?? personalAgyRelease(), extraDependencies: { selectManagedPersonalAgy: entry.select } });
+      try {
+        await assert.rejects(f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: entry.name }] }), entry.error, entry.name);
+        await f.event("turn_end");
+        assert.deepEqual(f.created, [], entry.name); assert.deepEqual(f.launches, [], entry.name);
+        const db = f.registry(); assert.equal(Number((db.database.prepare("SELECT COUNT(*) AS count FROM runs").get() as any).count), 0, entry.name); db.close();
+      } finally { await f.close(); }
+    }
+    // A source inside the mounted code root is refused even though it is otherwise private.
+    const f = await fixture({ sandboxRelease: personalAgyRelease(), extraDependencies: { selectManagedPersonalAgy: (run) => { const inside = path.join(f.root, "agy-test-account"); if (!existsSync(inside)) writeFakeSealedSource(inside, live.canary); return liveTrialSelection(run, inside, live.read); } } });
+    try {
+      await assert.rejects(f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "inside code root" }] }), /overlaps a home, credential, runtime, code/);
+      assert.deepEqual(f.created, []);
+    } finally { await f.close(); }
+  } finally { rmSync(live.root, { recursive: true, force: true }); }
+});
+
+test("live trial cancellation during guest provisioning never launches, removes the exact Sandbox, and leaves the source untouched", async () => {
+  const live = liveInputs("pi-live-mount-cancel-");
+  let releaseProvision = () => {}; const gate = new Promise<void>((resolve) => { releaseProvision = resolve; }); let entered = false;
+  const before = JSON.stringify(readdirSync(live.source, { recursive: true }).sort());
+  const f = await fixture({ sandboxRelease: personalAgyRelease(), extraDependencies: {
+    selectManagedPersonalAgy: (run) => liveTrialSelection(run, live.source, live.read),
+    provisionManagedPersonalAgy: liveProvision(async () => { entered = true; await gate; })
+  } satisfies PersonalAgyDependencies });
+  try {
+    const started = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "cancel during provisioning" }] }));
+    const handler = f.handlers.get("turn_end")![0]!; handler({}, f.context); await waitFor(() => entered);
+    let resolved = false; const cancelling = f.call("worker_control", { action: "cancel", workerId: started.workerId }).then((value) => { resolved = true; return value; });
+    await new Promise((resolve) => setTimeout(resolve, 20)); assert.equal(resolved, false, "cancellation waits for the provisioning boundary");
+    releaseProvision(); await cancelling;
+    const db = f.registry(); const run = getWorkerRun(db, started.workerId, started.runId)!; const worker = getWorker(db, started.workerId)!; db.close();
+    assert.equal(run.outcome, "cancelled"); assert.equal(worker.status, "idle");
+    assert.equal(f.launches.length, 0, "a cancelled provisioning generation is never launched");
+    await waitFor(() => f.removed.includes(started.runId));
+    assert.equal(JSON.stringify(readdirSync(live.source, { recursive: true }).sort()), before, "teardown never writes back to the operator source");
+    await waitFor(() => f.messageAttempts.some((message) => message.details?.workerId === started.workerId && message.details?.event === "worker_settled"));
+    await acknowledgeWorkerDeliveries(f, started.workerId);
+    await f.call("worker_control", { action: "discard", workerId: started.workerId });
+    assert.equal(existsSync(path.join(f.workersRoot, started.workerId)), false, "discard removes the synthetic snapshot with the worker");
+    assert.equal(existsSync(path.join(live.source, "keyring", "login.keyring")), true, "discard never touches the operator source");
+  } finally { releaseProvision(); await f.close(); rmSync(live.root, { recursive: true, force: true }); }
 });

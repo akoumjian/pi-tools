@@ -1,6 +1,10 @@
 {
   "schemaVersion": 1,
   "files": [
+    "extensions/_shared/acp-delegate-activity.ts",
+    "extensions/_shared/acp-delegate-provenance.ts",
+    "extensions/_shared/agy-personal-contract.ts",
+    "extensions/_shared/async-completion-route.ts",
     "extensions/_shared/async-job-process.js",
     "extensions/_shared/async-job.ts",
     "extensions/_shared/atomic-json.js",
@@ -25,8 +29,12 @@
     "extensions/_shared/worker-platform.js",
     "extensions/_shared/worker-rpc-prompt.js",
     "extensions/_shared/workspace-sandbox.ts",
+    "extensions/acp-agent/index.ts",
+    "extensions/acp-agent/managed-personal.ts",
+    "extensions/acp-agent/mcp-proxy.js",
     "extensions/async-shell/index.ts",
     "extensions/async-shell/retention.ts",
+    "extensions/worker/agy-personal.ts",
     "extensions/worker/cache-lineage.ts",
     "extensions/worker/cleanup.ts",
     "extensions/worker/contract.ts",

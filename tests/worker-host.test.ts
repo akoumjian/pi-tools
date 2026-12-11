@@ -10,6 +10,10 @@ import { resolveWorkerSandboxPlatform } from "../extensions/_shared/worker-platf
 import { buildWorkerRpcArgs, type WorkerHostConfig } from "../extensions/worker/runner.js";
 import { assertWorkerSandboxReference, createWorkerSandboxAsync, MAX_WORKER_SANDBOX_RESOURCES, planWorkerSandbox, resolveWorkerSandboxResources, settleWorkerSandboxAsync, WORKER_SANDBOX_CPU_LIMIT, WORKER_SANDBOX_MEMORY_LIMIT, type WorkerSandboxRelease } from "../extensions/worker/sandbox.js";
 import { createReviewWorkspaceOverlayAsync, planReviewWorkspaceOverlay } from "../extensions/worker/review-workspace.js";
+import { assertEmbeddedRuntimeProvenance, expectedEmbeddedRuntimeProvenance } from "../extensions/worker/sandbox.js";
+import { workerRuntimeProvenance } from "../extensions/worker/runner.js";
+import { MANAGED_PERSONAL_AGY_ADAPTER_PATH } from "../extensions/_shared/agy-personal-contract.js";
+import { packagingEmbeddedRuntime, packagingReleaseCapability } from "./fixtures/agy-personal-fixture.js";
 
 const revisions = { pi: "1".repeat(40), profile: "2".repeat(40), piTools: "3".repeat(40), piDocparser: "4".repeat(40) };
 const extensionPaths = ["/opt/profile/extensions", "/opt/pi-tools/extensions/worker/runtime.ts"];
@@ -362,7 +366,7 @@ test("sbx RPC shim propagates guest signal termination as nonzero", async () => 
 }));
 
 test("spawned supervisor covers ordering, every result branch, missing-result grace, mutation-drained cancellation, and EOF-to-stop escalation", async () => {
-  for (const scenario of ["missing", "provider-error", "recovered-provider-error", "latest-provider-error", "review-missing", "review-repair", "delayed-settled", "settled-before-state", "ignore-eof", "cancel", "cancel-mutation", "cancel-result", "ordering", "outcome-completed", "outcome-needs_input", "outcome-blocked", "outcome-approve", "outcome-request_changes"]) await temp(async (root) => {
+  for (const scenario of ["acp-legacy-state", "active-delegate", "unresolved-delegate", "delegate-recovered", "missing", "provider-error", "recovered-provider-error", "latest-provider-error", "review-missing", "review-repair", "delayed-settled", "settled-before-state", "ignore-eof", "cancel", "cancel-mutation", "cancel-result", "ordering", "outcome-completed", "outcome-needs_input", "outcome-blocked", "outcome-approve", "outcome-request_changes"]) await temp(async (root) => {
     const workerId="worker_20260101000000_aaaaaaaa", runId="run_20260101000000_bbbbbbbb", sessionId=`session-${scenario}`, role=scenario === "review-repair" || scenario === "review-missing" || scenario === "outcome-approve" || scenario === "outcome-request_changes" ? "review" : "work";
     const workerRoot=path.join(root,"worker"), workspaceRoot=path.join(workerRoot,"workspace"), sessionDir=path.join(workerRoot,"session"), runDir=path.join(root,"supervision",runId);
     await mkdir(workspaceRoot,{recursive:true}); await writeFile(path.join(workspaceRoot,"report.md"),"# spawned review\n"); await mkdir(sessionDir,{recursive:true}); await mkdir(path.join(workerRoot,"async-shell")); await mkdir(runDir,{recursive:true});
@@ -370,16 +374,20 @@ test("spawned supervisor covers ordering, every result branch, missing-result gr
     const rpcTrace=path.join(root,"rpc.trace"), sbxTrace=path.join(root,"sbx.trace"), execPid=path.join(root,"exec.pid"), fakeSbx=path.join(root,"sbx"), fakeRpc=path.resolve("tests/fixtures/worker-sandbox-rpc-fixture.mjs");
     const settledFile=path.join(runDir,"settled.json"), beadsDir=path.join(root,"beads"), fakeBd=path.join(root,"bd"); await mkdir(beadsDir); await writeFile(fakeBd,`#!/usr/bin/env node\nconst args=process.argv.slice(2); if(args.includes("where")) process.stdout.write(${JSON.stringify(JSON.stringify({prefix:"personal",path:"__BEADS__",database_path:"__DB__"}))}.replace("__BEADS__",${JSON.stringify(beadsDir)}).replace("__DB__",${JSON.stringify(path.join(beadsDir,"db"))})); else if(args.includes("update")){Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,1000);process.stdout.write('{"ok":true}');} else process.stdout.write('[]');\n`); await chmod(fakeBd,0o755);
     await writeFile(fakeSbx,`#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(sbxTrace)}\nif [ "$1" = exec ]; then echo $$ > ${JSON.stringify(execPid)}; while [ "$1" != env ]; do shift; done; shift; while echo "$1" | grep -q '='; do export "$1"; shift; done; shift; exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeRpc)} "$@"; fi\nif [ "$1" = stop ]; then echo 'sbx-stop' >> ${JSON.stringify(rpcTrace)}; if test -e ${JSON.stringify(settledFile)}; then echo 'stop:settled=yes' >> ${JSON.stringify(sbxTrace)}; else echo 'stop:settled=no' >> ${JSON.stringify(sbxTrace)}; fi; test -e ${JSON.stringify(execPid)} && kill -KILL "$(cat ${JSON.stringify(execPid)})" 2>/dev/null || :; fi\nexit 0\n`); await chmod(fakeSbx,0o755);
-    const provenance={protocolVersion:1,sandboxName:`pi-case-${scenario.replaceAll("_","-")}`,creationNonce:"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",piRevision:"1".repeat(40),profileRevision:"2".repeat(40),piToolsRevision:"3".repeat(40),piDocparserRevision:"4".repeat(40),stagedLockSha256:"e".repeat(64),resourceManifestSha256:"a".repeat(64),runtimeProvenanceSha256:"e".repeat(64),imageDigest:"b".repeat(64),kitSha256:"c".repeat(64),sbxVersion:"v0.49.1",sbxBuildCommit:"c5b19951af121b439800029695f88bf1139a0b0b",inspectEvidenceSha256:"f".repeat(64),sbxVersionEvidenceSha256:"9".repeat(64),extensionPaths:["/opt/pi-tools/runtime.ts"],observedSandboxId:"sandbox-id-1234",observedRuntimeSha256:"d".repeat(64)};
+    const provenance={protocolVersion:1,sandboxName:`pi-case-${scenario.replaceAll("_","-")}`,creationNonce:"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",piRevision:"1".repeat(40),profileRevision:"2".repeat(40),piToolsRevision:"3".repeat(40),piDocparserRevision:"4".repeat(40),stagedLockSha256:"e".repeat(64),resourceManifestSha256:"a".repeat(64),runtimeProvenanceSha256:"e".repeat(64),imageDigest:"b".repeat(64),kitSha256:"c".repeat(64),sbxVersion:"v0.49.1",sbxBuildCommit:"c5b19951af121b439800029695f88bf1139a0b0b",inspectEvidenceSha256:"f".repeat(64),sbxVersionEvidenceSha256:"9".repeat(64),extensionPaths:["acp-legacy-state","active-delegate","unresolved-delegate","delegate-recovered"].includes(scenario)?["/opt/pi-tools/extensions/acp-agent/index.ts"]:["/opt/pi-tools/runtime.ts"],observedSandboxId:"sandbox-id-1234",observedRuntimeSha256:"d".repeat(64)};
     const sandbox={kind:"docker-sandbox",sandboxName:provenance.sandboxName,creationNonce:provenance.creationNonce,workingDirectory:workspaceRoot,workspaceRoot,rpcLauncher:"/opt/pi-worker/launch.mjs"};
     const launchManifestFile=path.join(runDir,"launch.json"), launchText=`${JSON.stringify({version:1,sbxPath:fakeSbx,sandbox,guestEnvironment:{FAKE_TRACE:rpcTrace,FAKE_SCENARIO:scenario,FAKE_WORKER_IDENTITY:JSON.stringify({workerId,runId,role,sessionId,...provenance})}})}\n`; await writeFile(launchManifestFile,launchText);
     const resultFile=path.join(runDir,"result.json"), processFile=path.join(runDir,"process.json"), authorizationFile=path.join(runDir,"authorization.json"), cancellationFile=path.join(runDir,"cancel-request.json"), configFile=path.join(runDir,"host.json");
     await writeFile(authorizationFile,`${JSON.stringify({version:2,workerId,runId,processNonce:"process-nonce",sandboxName:sandbox.sandboxName,creationNonce:sandbox.creationNonce})}\n`);
     const config={version:2,backend:"docker-sandbox",workerId,runId,role,sessionId,sessionFile,sessionDir,workerRoot,workspaceRoot,supervisionRoot:runDir,asyncJobRoot:path.join(workerRoot,"async-shell"),taskIds:["personal-test"],resultFile,settledFile,helloFile:path.join(runDir,"hello.json"),stateFile:path.join(runDir,"state.json"),processFile,processNonce:"process-nonce",hostConfigFile:configFile,cancellationFile,authorizationFile,launchManifestFile,launchManifestSha256:createHash("sha256").update(launchText).digest("hex"),prompt:"race probe",sandbox,sandboxShimPath:path.resolve("scripts/worker-sbx-rpc.mjs"),sbxPath:fakeSbx,runtimeProvenance:provenance,rpcArgs:["--session",sessionFile]}; await writeFile(configFile,`${JSON.stringify(config)}\n`);
-    const host=spawn(process.execPath,[path.resolve("scripts/worker-host.mjs"),configFile],{cwd:workspaceRoot,env:{...process.env,PI_WORKER_JOB_TOKEN:`job-${scenario}`,PI_WORKER_ID:workerId,PI_WORKER_RUN_ID:runId,PI_WORKER_RESULT_FILE:resultFile,PI_WORKER_WORKSPACE_ROOT:workspaceRoot,PI_WORKER_STATE_ROOT:workerRoot,PI_WORKER_SUPERVISION_ROOT:runDir,PI_WORKER_ASYNC_JOB_ROOT:path.join(workerRoot,"async-shell"),PI_WORKER_TASK_IDS:JSON.stringify(["personal-test"]),PI_WORKER_ROLE:role,PI_WORKER_BD_PATH:fakeBd,PI_WORKER_BEADS_ROUTE:JSON.stringify({prefix:"personal",path:beadsDir,databasePath:path.join(beadsDir,"db")}),BEADS_DIR:beadsDir,PI_WORKER_AUTHORIZATION_FILE:authorizationFile,PI_WORKER_PROCESS_NONCE:"process-nonce"},stdio:["ignore","pipe","pipe"]});
+    const hostStartedAt=Date.now(); const host=spawn(process.execPath,[path.resolve("scripts/worker-host.mjs"),configFile],{cwd:workspaceRoot,env:{...process.env,PI_WORKER_JOB_TOKEN:`job-${scenario}`,PI_WORKER_ID:workerId,PI_WORKER_RUN_ID:runId,PI_WORKER_RESULT_FILE:resultFile,PI_WORKER_WORKSPACE_ROOT:workspaceRoot,PI_WORKER_STATE_ROOT:workerRoot,PI_WORKER_SUPERVISION_ROOT:runDir,PI_WORKER_ASYNC_JOB_ROOT:path.join(workerRoot,"async-shell"),PI_WORKER_TASK_IDS:JSON.stringify(["personal-test"]),PI_WORKER_ROLE:role,PI_WORKER_BD_PATH:fakeBd,PI_WORKER_BEADS_ROUTE:JSON.stringify({prefix:"personal",path:beadsDir,databasePath:path.join(beadsDir,"db")}),BEADS_DIR:beadsDir,PI_WORKER_AUTHORIZATION_FILE:authorizationFile,PI_WORKER_PROCESS_NONCE:"process-nonce"},stdio:["ignore","pipe","pipe"]});
     if(scenario==="cancel" || scenario==="cancel-mutation" || scenario==="cancel-result"){ await waitForText(rpcTrace,scenario==="cancel-result"?"result-sent":"cancel-ready",15_000); await writeFile(cancellationFile,`${JSON.stringify({version:1,workerId,runId})}\n`); }
-    const [code,,stderr]=await Promise.all([new Promise<number|null>((resolve,reject)=>{host.once("error",reject);host.once("exit",resolve)}),collectStream(host.stdout),collectStream(host.stderr)]);
-    const rpc=await readFile(rpcTrace,"utf8"), sbx=await readFile(sbxTrace,"utf8"); assert.match(rpc,/eof/); assert.doesNotMatch(rpc,/signal:/); assert.equal((rpc.match(/^in:get_state:/gm) ?? []).length,1,`${scenario} must use get_state only for startup identity`);
+    const [code,,stderr]=await Promise.all([new Promise<number|null>((resolve,reject)=>{host.once("error",reject);host.once("exit",resolve)}),collectStream(host.stdout),collectStream(host.stderr)]); const hostElapsedMs=Date.now()-hostStartedAt;
+    const rpc=await readFile(rpcTrace,"utf8"), sbx=await readFile(sbxTrace,"utf8"); assert.match(rpc,/eof/); assert.doesNotMatch(rpc,/signal:/); assert.equal((rpc.match(/^in:get_state:/gm) ?? []).length,scenario === "acp-legacy-state" ? 0 : 1,`${scenario} must use get_state only for startup identity`);
+    if(scenario==="acp-legacy-state"){assert.notEqual(code,0);assert.match(rpc,/checked:acp-legacy-state-rejected:Host handler failed/);assert.equal(existsSync(resultFile),false,"attested ACP workers cannot omit delegate accounting through legacy state");}
+    if(scenario==="active-delegate"){ assert.notEqual(code,0);assert.match(rpc,/checked:active-delegate-rejected:Host handler failed/);assert.equal(existsSync(resultFile),false,"the host refuses typed handoff while ACP delegation is active");}
+    if(scenario==="unresolved-delegate"){assert.notEqual(code,0);assert.match(stderr,/settled with 1 unresolved ACP delegate ownership record\(s\) and no worker_result_submit/);assert.match(rpc,/checked:unresolved-delegate-settled/);assert.equal(existsSync(resultFile),false);assert.equal(existsSync(settledFile),false);assert.ok(hostElapsedMs>=4_500&&hostElapsedMs<20_000,`unresolved delegate grace was not bounded: ${hostElapsedMs}ms`);assert.doesNotMatch(sbx,/^stop /m);}
+    if(scenario==="delegate-recovered"){assert.equal(code,0,stderr);assert.equal(JSON.parse(await readFile(resultFile,"utf8")).result.outcome,"completed");assert.equal(existsSync(settledFile),true);assert.match(rpc,/delegate-state:1:0:open:idle[\s\S]*delegate-state:2:1:open:active[\s\S]*delegate-state:3:0:submitting:active[\s\S]*delegate-state:4:0:accepted:idle[\s\S]*checked:delegate-recovered/);}
     if(scenario==="missing"){assert.notEqual(code,0);assert.match(stderr,/without worker_result_submit/);assert.doesNotMatch(sbx,/^stop /m);}
     if(scenario==="provider-error"){assert.notEqual(code,0);assert.match(stderr,/PRIMARY_PROVIDER_RUNTIME_FAILURE/);assert.doesNotMatch(stderr,/without worker_result_submit/);assert.doesNotMatch(sbx,/^stop /m);}
     if(scenario==="recovered-provider-error"){assert.notEqual(code,0);assert.match(stderr,/without worker_result_submit/);assert.doesNotMatch(stderr,/STALE_PROVIDER_RUNTIME_FAILURE/);assert.doesNotMatch(sbx,/^stop /m);}
@@ -390,8 +398,133 @@ test("spawned supervisor covers ordering, every result branch, missing-result gr
     if(scenario==="settled-before-state"){assert.equal(code,0,stderr);assert.ok(rpc.indexOf("authoritative-agent-settled-before-accepted-state")>=0 && rpc.indexOf("authoritative-agent-settled-before-accepted-state")<rpc.indexOf("accepted-state-after-agent-settled") && rpc.indexOf("accepted-state-after-agent-settled")<rpc.indexOf("eof"),"agent_settled must still wait for accepted typed state");}
     if(scenario==="ignore-eof"){assert.equal(existsSync(settledFile),true);assert.match(sbx,/^stop /m);assert.match(sbx,/stop:settled=yes/);assert.ok(rpc.indexOf("eof")>=0 && rpc.indexOf("eof")<rpc.indexOf("sbx-stop"));}
     if(scenario==="cancel" || scenario==="cancel-mutation" || scenario==="cancel-result"){assert.notEqual(code,0);assert.doesNotMatch(sbx,/^stop /m);if(scenario==="cancel-mutation")assert.match(rpc,/mutation-response:success/);assert.ok(rpc.indexOf("mutation-response:success")<rpc.indexOf("eof"));if(scenario==="cancel-result"){assert.equal(existsSync(resultFile),true);assert.equal(JSON.parse(await readFile(resultFile,"utf8")).result.outcome,"completed");}}
-    if(scenario==="ordering"){assert.equal(code,0,stderr);for(const label of ["state-before-hello-rejected","mismatched-hello-rejected","duplicate-hello-rejected","state-additional-field-rejected","state-sequence-replay-rejected"])assert.match(rpc,new RegExp(`checked:${label}`));}
+    if(scenario==="ordering"){assert.equal(code,0,stderr);for(const label of ["state-before-hello-rejected","mismatched-hello-rejected","duplicate-hello-rejected","state-additional-field-rejected","legacy-state-accepted","state-sequence-replay-rejected"])assert.match(rpc,new RegExp(`checked:${label}`));}
     if(scenario.startsWith("outcome-")){assert.equal(code,0,stderr);assert.equal(JSON.parse(await readFile(resultFile,"utf8")).result.outcome,scenario.slice(8));assert.match(rpc,new RegExp(`checked:${scenario}`));}
   });
 });
 async function waitForText(file:string,text:string,timeout:number){const start=Date.now();while(Date.now()-start<timeout){try{if((await readFile(file,"utf8")).includes(text))return;}catch{}await new Promise((resolve)=>setTimeout(resolve,20));}throw new Error(`Timed out waiting for ${text} in ${file}`);}
+
+const capablePaths = [...extensionPaths, MANAGED_PERSONAL_AGY_ADAPTER_PATH];
+const embeddedFields = { protocolVersion: 1, stagedLockSha256: "e".repeat(64), piRevision: revisions.pi, profileRevision: revisions.profile, piToolsRevision: revisions.piTools, piDocparserRevision: revisions.piDocparser, resourceManifestSha256: "c".repeat(64) };
+const capableRuntimeJson = packagingEmbeddedRuntime({ ...embeddedFields, extensionPaths: capablePaths }, true);
+function capableRelease(base: WorkerSandboxRelease, capabilities: unknown = { agy: packagingReleaseCapability() }): WorkerSandboxRelease {
+  return { ...base, guest: { ...base.guest, extensionPaths: capablePaths, runtimeProvenanceSha256: createHash("sha256").update(capableRuntimeJson).digest("hex"), capabilities } } as WorkerSandboxRelease;
+}
+const planCapable = (workerRoot: string, codeRoot: string, value: WorkerSandboxRelease) => planWorkerSandbox({ workerId: "worker_20260101000000_aaaaaaaa", runId: "run_20260101000000_bbbbbbbb", creationNonce: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", workerRoot, codeRoot, mounts: [], release: value });
+
+test("Sandbox planning carries the exact validated agy capability and refuses malformed capability releases", async () => temp(async (root) => {
+  const workerRoot = path.join(root, "worker"); const codeRoot = path.join(root, "Code"); await mkdir(workerRoot); await mkdir(codeRoot);
+  const legacy = planCapable(workerRoot, codeRoot, release);
+  assert.equal(Object.hasOwn(legacy, "capabilities"), false, "capability-absent default release plans unchanged");
+  const capable = planCapable(workerRoot, codeRoot, capableRelease(release));
+  assert.deepEqual(capable.capabilities, { agy: packagingReleaseCapability() });
+  assert.deepEqual(capable.extensionPaths, capablePaths);
+  const { capabilityManifestSha256: _m, nativePackageLockSha256: _n, installedPackageLockSha256: _i, ...baseOnly } = packagingReleaseCapability();
+  for (const [label, capabilities, error] of [
+    ["base-only", { agy: baseOnly }, /three evidence digests/],
+    ["wrong nested package", { agy: { ...packagingReleaseCapability(), nativePackages: ["bubblewrap"] } }, /nativePackages does not match/],
+    ["extra capability", { agy: packagingReleaseCapability(), other: {} }, /exactly agy/]
+  ] as const) assert.throws(() => planCapable(workerRoot, codeRoot, capableRelease(release, capabilities)), error, label);
+  assert.throws(() => planCapable(workerRoot, codeRoot, { ...release, guest: { ...release.guest, extensionPaths: capablePaths } }), /without an exact agy capability record/, "adapter alone is not a capable release");
+  assert.throws(() => assertWorkerSandboxReference({ ...capable, capabilities: { agy: { ...packagingReleaseCapability(), installedPackageLockSha256: "x" } } } as any), /SHA-256 digest/);
+  assert.throws(() => assertWorkerSandboxReference({ ...capable, extensionPaths }), /adapter attested exactly once and last/);
+  const reordered = { agy: Object.fromEntries(Object.entries(packagingReleaseCapability()).reverse()) };
+  assert.throws(() => assertWorkerSandboxReference({ ...capable, capabilities: reordered as any }), /not the exact validated release record/);
+}));
+
+test("embedded runtime provenance must equal the existing fields plus exactly the BASE capability object", async () => temp(async (root) => {
+  const workerRoot = path.join(root, "worker"); const codeRoot = path.join(root, "Code"); await mkdir(workerRoot); await mkdir(codeRoot);
+  const legacy = planCapable(workerRoot, codeRoot, release);
+  const capable = planCapable(workerRoot, codeRoot, capableRelease(release));
+  assert.doesNotThrow(() => assertEmbeddedRuntimeProvenance(legacy, runtimeJson));
+  assert.doesNotThrow(() => assertEmbeddedRuntimeProvenance(capable, capableRuntimeJson));
+  assert.equal(JSON.stringify(expectedEmbeddedRuntimeProvenance(capable)), capableRuntimeJson, "byte-identical to the packaging's embedded text");
+  const embedded = JSON.parse(capableRuntimeJson);
+  const drift = (mutate: (value: any) => void) => { const value = structuredClone(embedded); mutate(value); return JSON.stringify(value); };
+  for (const [label, text] of [
+    ["capable image without capabilities", JSON.stringify({ ...embeddedFields, extensionPaths: capablePaths })],
+    ["release evidence in the embedded record", drift((value) => { value.capabilities.agy = packagingReleaseCapability(); })],
+    ["drifted nested package", drift((value) => { value.capabilities.agy.nativePackages.push("libsecret-tools"); })],
+    ["drifted binary digest", drift((value) => { value.capabilities.agy.sha256 = "0".repeat(64); })],
+    ["missing nested field", drift((value) => { delete value.capabilities.agy.requiredTools; })],
+    ["extra capability", drift((value) => { value.capabilities.other = {}; })],
+    ["reordered capability keys", drift((value) => { value.capabilities.agy = Object.fromEntries(Object.entries(value.capabilities.agy).reverse()); })],
+    ["capability before extension paths", JSON.stringify({ ...embeddedFields, capabilities: embedded.capabilities, extensionPaths: capablePaths })],
+    ["not JSON", "{"]
+  ] as const) assert.throws(() => assertEmbeddedRuntimeProvenance(capable, text), /embedded runtime provenance/, label);
+  assert.throws(() => assertEmbeddedRuntimeProvenance(legacy, packagingEmbeddedRuntime({ ...embeddedFields, extensionPaths }, true)), /does not match the approved release/, "legacy release cannot accept a capable image");
+}));
+
+test("Sandbox creation observes a packaging-shaped capable image and refuses embedded capability drift", async () => temp(async (root) => {
+  const workerRoot = path.join(root, "worker"); const codeRoot = path.join(root, "Code"); await mkdir(workerRoot); await mkdir(codeRoot);
+  const runtimeFile = path.join(root, "embedded-runtime.json"); const state = path.join(root, "state");
+  const fake = path.join(root, "sbx"); await writeFile(fake, `#!/bin/sh
+if [ "$1" = version ]; then printf 'sbx version v0.49.1 c5b19951af121b439800029695f88bf1139a0b0b\n'
+elif [ "$1 $2" = "template load" ]; then :
+elif [ "$1" = create ]; then printf '%s\n' "$3" > ${JSON.stringify(state)}
+elif [ "$1" = inspect ]; then printf '{"name":"%s","id":"sandbox-id-1234","status":"running"}\n' "$2"
+elif [ "$1" = exec ] && printf '%s\n' "$*" | grep -q PI_WORKER_RUNTIME_ROOT_V1; then printf 'PI_WORKER_RUNTIME_ROOT_V1\n'
+elif [ "$1" = exec ]; then printf 'platform=${resolveWorkerSandboxPlatform()}\ncpu=1\nmemoryBytes=4294967296\nruntime=%s\nresource=%s\n' "$(cat ${JSON.stringify(runtimeFile)})" '${release.guest.resourceManifestSha256}'
+elif [ "$1 $2" = "ls --json" ]; then if test -e ${JSON.stringify(state)}; then printf '[{"id":"sandbox-id-1234","name":"%s"}]\n' "$(cat ${JSON.stringify(state)})"; else printf '[]\n'; fi
+elif [ "$1" = stop ]; then :
+elif [ "$1" = rm ]; then rm -f ${JSON.stringify(state)}
+else exit 64
+fi
+`); await chmod(fake, 0o755);
+  const exact = capableRelease(await releaseWithExactKit(root));
+  const planned = planCapable(workerRoot, codeRoot, exact);
+  await writeFile(runtimeFile, capableRuntimeJson);
+  const created = await createWorkerSandboxAsync(fake, planned);
+  assert.deepEqual(created.capabilities, { agy: packagingReleaseCapability() }, "observation retains the exact release capability");
+  assert.equal(created.observedRuntimeSha256, exact.guest.runtimeProvenanceSha256);
+  assert.deepEqual(workerRuntimeProvenance(created).capabilities, { agy: packagingReleaseCapability() });
+  await settleWorkerSandboxAsync(fake, created);
+  const embedded = JSON.parse(capableRuntimeJson); embedded.capabilities.agy.requiredTools = ["agy"];
+  await writeFile(runtimeFile, JSON.stringify(embedded));
+  await assert.rejects(createWorkerSandboxAsync(fake, planned), /embedded runtime provenance does not match the approved release/);
+  await writeFile(runtimeFile, JSON.stringify({ ...embeddedFields, extensionPaths: capablePaths }));
+  await assert.rejects(createWorkerSandboxAsync(fake, planned), /embedded runtime provenance does not match the approved release/, "base-only drift: image without the capability");
+}));
+
+test("spawned supervisor requires exact capability echo in the runtime hello and refuses missing, extra, and drifted fields", async () => {
+  const capability = packagingReleaseCapability();
+  const cases = [
+    { name: "capable", scenario: "outcome-completed", paths: capablePaths, config: { agy: capability }, hello: { agy: capability } },
+    { name: "drift", scenario: "hello-rejected-drift", paths: capablePaths, config: { agy: capability }, hello: { agy: { ...capability, installedPackageLockSha256: "0".repeat(64) } } },
+    { name: "missing", scenario: "hello-rejected-missing", paths: capablePaths, config: { agy: capability }, hello: undefined },
+    { name: "extra", scenario: "hello-rejected-extra", paths: extensionPaths, config: undefined, hello: { agy: capability } },
+    { name: "malformed config", scenario: "outcome-completed", paths: capablePaths, config: { agy: { ...capability, nativePackages: [] } }, hello: { agy: capability } }
+  ];
+  for (const entry of cases) await temp(async (root) => {
+    const workerId = "worker_20260101000000_aaaaaaaa", runId = "run_20260101000000_bbbbbbbb", sessionId = `session-capability-${entry.name.replaceAll(" ", "-")}`;
+    const workerRoot = path.join(root, "worker"), workspaceRoot = path.join(workerRoot, "workspace"), sessionDir = path.join(workerRoot, "session"), runDir = path.join(root, "supervision", runId);
+    await mkdir(workspaceRoot, { recursive: true }); await mkdir(sessionDir, { recursive: true }); await mkdir(path.join(workerRoot, "async-shell")); await mkdir(runDir, { recursive: true });
+    const sessionFile = path.join(sessionDir, "session.jsonl"); await writeFile(sessionFile, `${JSON.stringify({ type: "session", id: sessionId, cwd: workspaceRoot })}\n`);
+    const rpcTrace = path.join(root, "rpc.trace"), fakeSbx = path.join(root, "sbx"), fakeRpc = path.resolve("tests/fixtures/worker-sandbox-rpc-fixture.mjs");
+    await writeFile(fakeSbx, `#!/bin/sh\nif [ "$1" = exec ]; then while [ "$1" != env ]; do shift; done; shift; while echo "$1" | grep -q '='; do export "$1"; shift; done; shift; exec ${JSON.stringify(process.execPath)} ${JSON.stringify(fakeRpc)} "$@"; fi\nexit 0\n`); await chmod(fakeSbx, 0o755);
+    const beadsDir = path.join(root, "beads"), fakeBd = path.join(root, "bd"); await mkdir(beadsDir); await writeFile(fakeBd, "#!/bin/sh\nprintf '[]'\n"); await chmod(fakeBd, 0o755);
+    const base = { protocolVersion: 1, sandboxName: "pi-capability-case", creationNonce: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", piRevision: "1".repeat(40), profileRevision: "2".repeat(40), piToolsRevision: "3".repeat(40), piDocparserRevision: "4".repeat(40), stagedLockSha256: "e".repeat(64), resourceManifestSha256: "a".repeat(64), runtimeProvenanceSha256: "e".repeat(64), imageDigest: "b".repeat(64), kitSha256: "c".repeat(64), sbxVersion: "v0.49.1", sbxBuildCommit: "c5b19951af121b439800029695f88bf1139a0b0b", inspectEvidenceSha256: "f".repeat(64), sbxVersionEvidenceSha256: "9".repeat(64), extensionPaths: entry.paths, observedSandboxId: "sandbox-id-1234", observedRuntimeSha256: "d".repeat(64) };
+    const configProvenance = { ...base, ...(entry.config ? { capabilities: entry.config } : {}) };
+    const helloProvenance = { ...base, ...(entry.hello ? { capabilities: entry.hello } : {}) };
+    const sandbox = { kind: "docker-sandbox", sandboxName: base.sandboxName, creationNonce: base.creationNonce, workingDirectory: workspaceRoot, workspaceRoot, rpcLauncher: "/opt/pi-worker/launch.mjs" };
+    const launchManifestFile = path.join(runDir, "launch.json"), launchText = `${JSON.stringify({ version: 1, sbxPath: fakeSbx, sandbox, guestEnvironment: { FAKE_TRACE: rpcTrace, FAKE_SCENARIO: entry.scenario, FAKE_WORKER_IDENTITY: JSON.stringify({ workerId, runId, role: "work", sessionId, ...helloProvenance }) } })}\n`; await writeFile(launchManifestFile, launchText);
+    const resultFile = path.join(runDir, "result.json"), settledFile = path.join(runDir, "settled.json"), helloFile = path.join(runDir, "hello.json"), authorizationFile = path.join(runDir, "authorization.json"), configFile = path.join(runDir, "host.json");
+    await writeFile(authorizationFile, `${JSON.stringify({ version: 2, workerId, runId, processNonce: "process-nonce", sandboxName: sandbox.sandboxName, creationNonce: sandbox.creationNonce })}\n`);
+    const config = { version: 2, backend: "docker-sandbox", workerId, runId, role: "work", sessionId, sessionFile, sessionDir, workerRoot, workspaceRoot, supervisionRoot: runDir, asyncJobRoot: path.join(workerRoot, "async-shell"), taskIds: ["personal-test"], resultFile, settledFile, helloFile, stateFile: path.join(runDir, "state.json"), processFile: path.join(runDir, "process.json"), processNonce: "process-nonce", hostConfigFile: configFile, cancellationFile: path.join(runDir, "cancel-request.json"), authorizationFile, launchManifestFile, launchManifestSha256: createHash("sha256").update(launchText).digest("hex"), prompt: "capability probe", sandbox, sandboxShimPath: path.resolve("scripts/worker-sbx-rpc.mjs"), sbxPath: fakeSbx, runtimeProvenance: configProvenance, rpcArgs: ["--session", sessionFile], timeoutMs: 15_000 };
+    await writeFile(configFile, `${JSON.stringify(config)}\n`);
+    const host = spawn(process.execPath, [path.resolve("scripts/worker-host.mjs"), configFile], { cwd: workspaceRoot, env: { ...process.env, PI_WORKER_JOB_TOKEN: `job-capability-${entry.name.replaceAll(" ", "-")}`, PI_WORKER_ID: workerId, PI_WORKER_RUN_ID: runId, PI_WORKER_RESULT_FILE: resultFile, PI_WORKER_WORKSPACE_ROOT: workspaceRoot, PI_WORKER_STATE_ROOT: workerRoot, PI_WORKER_SUPERVISION_ROOT: runDir, PI_WORKER_ASYNC_JOB_ROOT: path.join(workerRoot, "async-shell"), PI_WORKER_TASK_IDS: JSON.stringify(["personal-test"]), PI_WORKER_ROLE: "work", PI_WORKER_BD_PATH: fakeBd, PI_WORKER_BEADS_ROUTE: JSON.stringify({ prefix: "personal", path: beadsDir, databasePath: path.join(beadsDir, "db") }), BEADS_DIR: beadsDir, PI_WORKER_AUTHORIZATION_FILE: authorizationFile, PI_WORKER_PROCESS_NONCE: "process-nonce" }, stdio: ["ignore", "pipe", "pipe"] });
+    const [code, , stderr] = await Promise.all([new Promise<number | null>((resolve, reject) => { host.once("error", reject); host.once("exit", resolve); }), collectStream(host.stdout), collectStream(host.stderr)]);
+    const rpc = existsSync(rpcTrace) ? await readFile(rpcTrace, "utf8") : "";
+    if (entry.name === "capable") {
+      assert.equal(code, 0, `${stderr}\n${rpc}`); assert.equal(existsSync(settledFile), true);
+      assert.deepEqual(JSON.parse(await readFile(helloFile, "utf8")).capabilities, { agy: capability }, "the exact validated capability is accepted and retained in the hello");
+    } else if (entry.name === "malformed config") {
+      assert.notEqual(code, 0); assert.match(stderr, /nativePackages does not match/); assert.equal(rpc, "", "a malformed configured capability never starts the guest");
+    } else {
+      assert.notEqual(code, 0, entry.name); assert.equal(existsSync(helloFile), false, entry.name); assert.equal(existsSync(resultFile), false, entry.name);
+      // The guest only sees the generic host failure; the identical exact-capability case above is the control.
+      assert.match(rpc, new RegExp(`checked:${entry.scenario}:Host handler failed`), `${entry.name}: ${stderr}`);
+      assert.doesNotMatch(rpc, /in:prompt:/, `${entry.name} never receives a prompt`);
+    }
+  });
+});
