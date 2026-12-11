@@ -21,6 +21,10 @@ Index (extensions load in this order; see `package.json#pi.extensions`):
 15. [theme-preview](extensions/theme-preview.md) — `/themes:preview` live theme showcase.
 16. [tool-display](extensions/tool-display.md) — opt-in display wrapper for `document_parse`.
 
+Additional opt-in extension (not loaded by `package.json#pi.extensions`):
+
+- [acp-agent](extensions/acp-agent.md) — run a host-selected ACP agent while Pi exposes its live nested-callable tools over a private per-call MCP bridge.
+
 ## Conventions used in these docs
 
 Each extension doc follows the same outline:

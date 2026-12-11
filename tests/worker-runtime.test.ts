@@ -6,11 +6,17 @@ import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } fro
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { Check } from "typebox/value";
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import workerRuntimeExtension, { executeWorkerBeadsHostRequest, executeWorkerResultHostRequest, readWorkerRuntimeResult } from "../extensions/worker/runtime.js";
+import { acpDelegateActivityStatus, beginAcpDelegateActivity } from "../extensions/_shared/acp-delegate-activity.js";
 import { buildWorkerRpcArgs, type WorkerHostConfig } from "../extensions/worker/runner.js";
+import acpAgentExtension, { runAcpDelegate } from "../extensions/acp-agent/index.js";
 
+const fakeAcpAgent = fileURLToPath(new URL("./fixtures/fake-acp-agent.js", import.meta.url));
 const sha256 = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
 type FakeApi = ExtensionAPI & { tools: ToolDefinition[] };
@@ -63,6 +69,91 @@ if (args.includes("where")) {
 test("runtime exposes only consolidated worker tools", async () => {
   await fixture("work", async (_root, api) => {
     assert.deepEqual(api.tools.map((tool) => tool.name).sort(), ["worker_beads_tasks", "worker_result_submit"]);
+    assert.equal(api.tools.every((tool) => tool.exposure === "model-only"), true, "guest control-plane tools remain directly model-visible but cannot be reached by nested orchestrators");
+  });
+});
+
+test("candidate guest can opt into model-only ACP delegation without changing default registration", async () => {
+  await fixture("work", async (_root, api) => {
+    acpAgentExtension(api);
+    assert.deepEqual(api.tools.map((tool) => tool.name).sort(), ["acp_delegate", "worker_beads_tasks", "worker_result_submit"]);
+    assert.equal(api.tools.every((tool) => tool.exposure === "model-only"), true);
+  });
+});
+
+test("opt-in fake ACP work returns to the worker for validation, commit, and typed submission", async () => {
+  await fixture("work", async (root, api) => {
+    const repository = path.join(root, "repo");
+    await mkdir(repository);
+    execFileSync("git", ["init", "-q", repository]);
+    execFileSync("git", ["-C", repository, "config", "user.name", "Managed ACP Test"]);
+    execFileSync("git", ["-C", repository, "config", "user.email", "managed-acp@example.invalid"]);
+    await writeFile(path.join(repository, "README.md"), "# candidate\n");
+    execFileSync("git", ["-C", repository, "add", "README.md"]);
+    execFileSync("git", ["-C", repository, "commit", "-q", "-m", "baseline"]);
+
+    const candidateEdit: AgentTool = {
+      name: "candidate_edit",
+      label: "candidate_edit",
+      description: "Write one synthetic candidate file through Pi.",
+      parameters: Type.Object({}),
+      async execute() {
+        await writeFile(path.join(repository, "feature.js"), "export const managedAcpCandidate = true;\n");
+        return { content: [{ type: "text", text: "candidate written" }], details: {} };
+      }
+    };
+    const delegateApi = {
+      getActiveTools: () => [candidateEdit.name],
+      getAllTools: () => [{ name: candidateEdit.name, exposure: "direct" }]
+    } as unknown as ExtensionAPI;
+    const delegateContext = {
+      cwd: repository,
+      sessionManager: { getSessionId: () => "managed-acp-candidate-session" },
+      tools: [candidateEdit],
+      async executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }) {
+        assert.equal(name, candidateEdit.name);
+        const result = await candidateEdit.execute("managed-acp/edit", args as never, options?.signal, undefined);
+        return { result, isError: result.isError === true };
+      }
+    } as unknown as ExtensionToolContext;
+    const delegated = await runAcpDelegate(
+      delegateApi,
+      delegateContext,
+      { prompt: JSON.stringify({ calls: [{ name: candidateEdit.name }] }), timeoutMinutes: 1 },
+      undefined,
+      { command: process.execPath, args: [fakeAcpAgent] }
+    );
+    assert.match(delegated.content[0]?.type === "text" ? delegated.content[0].text : "", /candidate written/);
+    execFileSync(process.execPath, ["--check", path.join(repository, "feature.js")]);
+    execFileSync("git", ["-C", repository, "add", "feature.js"]);
+    execFileSync("git", ["-C", repository, "commit", "-q", "-m", "feat: synthetic managed ACP candidate"]);
+    assert.equal(execFileSync("git", ["-C", repository, "status", "--porcelain"], { encoding: "utf8" }), "", "worker validation leaves a clean exact commit");
+
+    const resultTool = api.tools.find((tool) => tool.name === "worker_result_submit")!;
+    const submitted = await resultTool.execute!("submit", { outcome: "completed", summary: "Validated and committed fake ACP candidate.", repositories: ["repo"] }, undefined, undefined, undefined as never);
+    assert.equal((submitted.details as { status: string }).status, "accepted");
+    const accepted = readWorkerRuntimeResult(path.join(root, "state", "result.json"));
+    assert.deepEqual(accepted.result.repositories, ["repo"]);
+    assert.equal(acpDelegateActivityStatus("managed-acp-candidate-session").total, 0);
+  });
+});
+
+test("result admission rejects active or unresolved ACP delegate ownership", async () => {
+  await fixture("work", async (root, api) => {
+    const resultTool = api.tools.find((tool) => tool.name === "worker_result_submit")!;
+    const active = beginAcpDelegateActivity("managed-worker-test-session");
+    assert.deepEqual(acpDelegateActivityStatus("managed-worker-test-session"), { active: 1, unresolved: 0, total: 1 });
+    const activeResult = await resultTool.execute!("active", { outcome: "completed", summary: "must wait" }, undefined, undefined, undefined as never);
+    assert.equal((activeResult.details as { status: string }).status, "rejected");
+    assert.match(JSON.stringify(activeResult.details), /ACP delegate work is not quiescent: 1 active, 0 unresolved teardown/);
+    assert.equal(existsSync(path.join(root, "state", "result.json")), false, "typed handoff is not committed around an active delegate");
+    active.unresolved();
+    const unresolvedResult = await resultTool.execute!("unresolved", { outcome: "completed", summary: "must remain sealed" }, undefined, undefined, undefined as never);
+    assert.equal((unresolvedResult.details as { status: string }).status, "rejected");
+    assert.match(JSON.stringify(unresolvedResult.details), /0 active, 1 unresolved teardown/);
+    assert.equal(existsSync(path.join(root, "state", "result.json")), false);
+    active.complete();
+    assert.equal(acpDelegateActivityStatus("managed-worker-test-session").total, 0);
   });
 });
 
@@ -228,6 +319,7 @@ test("status-less Beads updates remain JSON-safe and retries cannot duplicate du
 test("worker_result_submit returns the approved accepted/rejected semantic union", async () => {
   await fixture("work", async (_root, api) => {
     const tool = api.tools.find((candidate) => candidate.name === "worker_result_submit")!;
+    assert.equal(tool.exposure, "model-only");
     assert.equal(tool.description, "End the current worker run by submitting a structured result. Use it for completed work, requests for guidance, blockers, and review verdicts. The tool records the outcome, summary, optional question, repository roots, and ordinary non-repository artifact entry points, then seals the run and returns control to the parent. Completed reviewers must report a non-empty ordinary report file. It does not approve work, apply repositories, close tasks, or discard the worker.");
     const rejected = await tool.execute!("call", { outcome: "needs_input", summary: "question missing" }, undefined, undefined, undefined as never);
     assert.deepEqual((rejected.details as any).errors.map((item: any) => ({ code: item.code, path: item.path })), [{ code: "question_required", path: "question" }]);

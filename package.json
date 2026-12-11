@@ -50,6 +50,7 @@
     ]
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "2.12.0",
     "@mozilla/readability": "^0.6.0",
     "jsdom": "^27.0.1",
     "pi-docparser": "git+https://github.com/akoumjian/pi-docparser.git#e4c920a2b9e5bb8b7df428b1eb5740a6c65c9f03",
@@ -67,6 +68,7 @@
     "@earendil-works/pi-ai": "1.5.0",
     "@earendil-works/pi-coding-agent": "1.5.0",
     "@earendil-works/pi-tui": "1.5.0",
+    "@modelcontextprotocol/sdk": "1.26.0",
     "@types/jsdom": "^28.0.1",
     "@types/node": "^24.0.0",
     "@types/turndown": "^5.0.6",

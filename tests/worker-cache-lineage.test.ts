@@ -20,6 +20,7 @@ import {
 import {
   MANAGED_WORKER_TOOL_NAMES,
   WORKER_CACHE_LINEAGE_MAX_BYTES,
+  managedWorkerToolNames,
   continueWorkerCacheLineage,
   createWorkerCacheLineageRuntime,
   prepareWorkerCacheLineage,
@@ -34,6 +35,29 @@ const inheritedAffinity = "parent-cache-affinity";
 const forkMarker = "fork_marker_1234";
 const workerInstructions = "WORKER_CWD_SENTINEL=/private/worker\nWORKER_TOOL_GUIDELINE_SENTINEL=use-only-managed-tools";
 const route = { provider: "openai-codex", model: "gpt-5.6-sol", thinkingLevel: "xhigh" };
+
+test("managed-worker ACP tool authorization is exact and opt-in through attested extension provenance", () => {
+  assert.equal(MANAGED_WORKER_TOOL_NAMES.includes("acp_delegate" as never), false, "default managed workers retain the prior exact allowlist");
+  assert.deepEqual(managedWorkerToolNames(["/opt/pi-tools/extensions/worker/runtime.ts"]), [...MANAGED_WORKER_TOOL_NAMES]);
+  const enabled = managedWorkerToolNames([
+    "/opt/pi-tools/extensions/worker/runtime.ts",
+    "/opt/pi-tools/extensions/acp-agent/index.ts"
+  ]);
+  assert.deepEqual(enabled, ["worker_beads_tasks", "worker_result_submit", "acp_delegate", ...MANAGED_WORKER_TOOL_NAMES.slice(2)]);
+  assert.equal(managedWorkerToolNames(["/workspace/extensions/acp-agent/index.ts"]).includes("acp_delegate"), false);
+  assert.equal(managedWorkerToolNames(["/opt/pi-tools/extensions/acp-agent/not-index.ts"]).includes("acp_delegate"), false);
+
+  const previous = process.env.PI_WORKER_RUNTIME_PROVENANCE;
+  try {
+    process.env.PI_WORKER_RUNTIME_PROVENANCE = JSON.stringify({ extensionPaths: ["/opt/release/extensions/acp-agent/index.js"] });
+    const runtime = createWorkerCacheLineageRuntime(undefined);
+    assert.equal(runtime.guardTool("acp_delegate"), undefined, "the runtime closes over the attested opt-in allowlist");
+    assert.equal(runtime.guardTool("worker_run")?.terminate, true, "parent control-plane authority remains denied");
+  } finally {
+    if (previous === undefined) delete process.env.PI_WORKER_RUNTIME_PROVENANCE;
+    else process.env.PI_WORKER_RUNTIME_PROVENANCE = previous;
+  }
+});
 
 function codexContext(overrides: Record<string, unknown> = {}): ExtensionContext {
   return {
@@ -142,6 +166,7 @@ function workerPayload(options: {
   instructions?: string;
   preAssignment?: Record<string, unknown>[];
   trailing?: Record<string, unknown>[];
+  toolNames?: readonly string[];
 } = {}): Record<string, unknown> {
   const parentInput = parentPayload().input as unknown[];
   const markerItems = options.markerItems ?? 1;
@@ -164,7 +189,7 @@ function workerPayload(options: {
       ...assignments,
       ...(options.trailing ?? [])
     ],
-    tools: MANAGED_WORKER_TOOL_NAMES.map(functionTool),
+    tools: (options.toolNames ?? MANAGED_WORKER_TOOL_NAMES).map(functionTool),
     reasoning: { effort: "xhigh", summary: "auto" },
     tool_choice: "auto",
     parallel_tool_calls: true
@@ -2006,4 +2031,22 @@ test("parent cache capture canonicalizes a symlinked session ancestor before the
     const record = prepareWorkerCacheLineage({ stateRoot: path.join(root, "state"), workerStateDir: path.join(root, "worker"), parentSessionFile: realFile, parentSessionId: sessionId, route, marker: forkMarker, now: new Date("2026-09-24T12:00:01.000Z") });
     assert.equal(record.mode, "eligible", record.mode === "fresh" ? record.reason : undefined);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("opt-in ACP provenance reconstructs the exact extended cache-lineage tool set", () => {
+  const root = mkdtempSync(path.join(tmpdir(), "pi-worker-acp-lineage-"));
+  const previous = process.env.PI_WORKER_RUNTIME_PROVENANCE;
+  let runtime: ReturnType<typeof createWorkerCacheLineageRuntime> | undefined;
+  try {
+    const enabled = managedWorkerToolNames(["/opt/release/extensions/acp-agent/index.js"]);
+    process.env.PI_WORKER_RUNTIME_PROVENANCE = JSON.stringify({ extensionPaths: ["/opt/release/extensions/acp-agent/index.js"] });
+    runtime = createWorkerCacheLineageRuntime(captureAndPrepare(root));
+    const transformed = runtime.transformPayload(workerPayload({ toolNames: enabled }), codexContext()) as Record<string, any>;
+    assert.deepEqual(transformed.tool_choice.tools.map((tool: Record<string, unknown>) => tool.name), enabled);
+  } finally {
+    runtime?.restoreNetwork();
+    rmSync(root, { recursive: true, force: true });
+    if (previous === undefined) delete process.env.PI_WORKER_RUNTIME_PROVENANCE;
+    else process.env.PI_WORKER_RUNTIME_PROVENANCE = previous;
+  }
 });
