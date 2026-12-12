@@ -129,6 +129,7 @@ test("checked-in generation manifest covers local worker runtime imports and exc
     "extensions/worker/index.ts",
     "extensions/worker/sandbox.ts",
     "scripts/worker-host.mjs",
+    "scripts/worker-route-supervisor.mjs",
     "scripts/worker-rpc/rpc-client.js",
     "scripts/worker-sbx-rpc.mjs"
   ]) assert.ok(manifest.files.includes(required), required);

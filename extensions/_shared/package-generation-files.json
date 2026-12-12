@@ -48,6 +48,7 @@
     "extensions/worker/view.ts",
     "package.json",
     "scripts/worker-host.mjs",
+    "scripts/worker-route-supervisor.mjs",
     "scripts/worker-rpc/extension-host-transport.js",
     "scripts/worker-rpc/jsonl.js",
     "scripts/worker-rpc/rpc-client.js",

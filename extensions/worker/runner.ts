@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { startManagedAsyncJob, type ManagedAsyncJobHandle } from "../async-shell/index.js";
 import { resolveExecutable } from "../_shared/executable.js";
 import { assertSubagentRouteAllowed } from "../_shared/model-spec.js";
+import { asyncJobTokenProcessIds } from "../_shared/async-job.js";
 import { workerHostJobIdentity } from "../_shared/worker-host-job.js";
 import type { WorkerRole } from "./registry.js";
 import type { WorkerSandboxReference } from "./sandbox.js";
@@ -30,8 +31,12 @@ export type WorkerHostProcess = { version: 2; workerId: string; runId: string; p
 export type WorkerHostSettlement = { version: 1; workerId: string; runId: string; sessionId: string; resultFile: string; helloFile?: string; stateFile?: string; settledAt: string };
 export type LaunchWorkerHostInput = {
   record: WorkerLaunchRecord; prompt: string; resultFile: string; runDir: string; processFile: string; processNonce: string; hostJobRoot: string;
-  timeoutMs?: number; bdPath?: string; beadsRoute?: WorkerBeadsRoute; sandbox: WorkerSandboxReference; sbxPath: string;
+  timeoutMs?: number; bdPath?: string; beadsRoute: WorkerBeadsRoute; sandbox: WorkerSandboxReference; sbxPath: string;
 };
+export type ResolveWorkerBeadsRouteOptions = { signal?: AbortSignal; timeoutMs?: number; killGraceMs?: number };
+const MAX_BEADS_ROUTE_OUTPUT_BYTES = 64 * 1024;
+export const WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS = 180_000;
+const WORKER_BEADS_ROUTE_KILL_GRACE_MS = 1_000;
 
 export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, input: LaunchWorkerHostInput): { handle: ManagedAsyncJobHandle; config: WorkerHostConfig; configFile: string } {
   const record = input.record; const route = parseModelSelection(record.modelSelection);
@@ -52,7 +57,7 @@ export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, i
     supervisionRoot, asyncJobRoot: path.join(record.workerRoot, "async-shell"), taskIds: [...record.taskIds], role: record.role, ...(record.cacheLineage ? { cacheLineage: record.cacheLineage } : {}),
     resultFile: input.resultFile, settledFile: path.join(input.runDir, "settled.json"), helloFile: path.join(input.runDir, "runtime-hello.json"), stateFile: path.join(input.runDir, "runtime-state.json"), processFile: input.processFile,
     processNonce: input.processNonce, hostConfigFile: configFile, cancellationFile: path.join(input.runDir, "cancel-request.json"), authorizationFile, launchManifestFile, launchManifestSha256: "", prompt: input.prompt,
-    provider: route.provider, model: route.model, thinkingLevel: route.thinkingLevel, bdPath, beadsRoute: input.beadsRoute ?? resolveBeadsRoute(bdPath, context.cwd),
+    provider: route.provider, model: route.model, thinkingLevel: route.thinkingLevel, bdPath, beadsRoute: validateWorkerBeadsRoute(input.beadsRoute),
     sandbox: input.sandbox, sandboxShimPath: resolveSandboxShimScript(), sbxPath: input.sbxPath, runtimeProvenance, rpcArgs: [], ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs })
   };
   config.rpcArgs = buildWorkerRpcArgs(config);
@@ -90,9 +95,139 @@ export function buildWorkerRpcArgs(config: WorkerHostConfig): string[] {
     "--no-approve", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-extensions",
     ...config.sandbox.extensionPaths.flatMap((extensionPath) => ["-e", extensionPath])];
 }
-export function resolveBeadsRoute(bdPath: string, cwd: string): WorkerBeadsRoute { const output = execFileSync(bdPath, ["where", "--json"], { cwd, env: process.env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); const value = JSON.parse(output) as { prefix?: unknown; path?: unknown; database_path?: unknown }; if (value.prefix !== "personal" || typeof value.path !== "string" || typeof value.database_path !== "string") throw new Error("Managed workers require the central personal Beads route."); const resolvedPath = path.resolve(value.path); const ambientPath = process.env.BEADS_DIR?.trim(); if (!ambientPath || path.resolve(ambientPath) !== resolvedPath) throw new Error(`Managed workers require ambient BEADS_DIR to match the central route ${resolvedPath}.`); return { prefix: "personal", path: resolvedPath, databasePath: path.resolve(value.database_path) }; }
+export async function resolveWorkerBeadsRouteAsync(bdPath: string, cwd: string, options: ResolveWorkerBeadsRouteOptions = {}): Promise<WorkerBeadsRoute> {
+  const timeoutMs = options.timeoutMs ?? WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS;
+  const killGraceMs = options.killGraceMs ?? WORKER_BEADS_ROUTE_KILL_GRACE_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(killGraceMs) || killGraceMs <= 0) throw new Error("Worker Beads route bounds must be positive safe integers.");
+  if (options.signal?.aborted) throw new Error("Worker Beads route resolution was cancelled before it started.");
+  const output = await new Promise<string>((resolve, reject) => {
+    const supervised = process.platform !== "win32";
+    const processToken = randomUUID();
+    const supervisorEnv = { ...process.env }; delete supervisorEnv.PI_WORKER_JOB_TOKEN; delete supervisorEnv.BD_DISABLE_EVENT_FLUSH;
+    const directRouteEnv = { ...process.env, BD_DISABLE_EVENT_FLUSH: "1" };
+    const child = supervised
+      ? spawn(process.execPath, [resolveWorkerRouteSupervisorScript(), bdPath, processToken], { cwd, env: supervisorEnv, stdio: ["ignore", "pipe", "pipe", "ipc"], detached: true })
+      : spawn(bdPath, ["where", "--json"], { cwd, env: directRouteEnv, stdio: ["ignore", "pipe", "pipe"] });
+    const childPid = child.pid; const stdoutStream = child.stdout!; const stderrStream = child.stderr!;
+    let stdout = Buffer.alloc(0); let stderrBytes = 0; let stopping: Error | undefined; let cleanupUnconfirmed: Error | undefined; let settled = false; let directChildExited = false; let stdioClosed = false; let supervisorExitRequested = false;
+    let routeResult: { code: number | null; signal: NodeJS.Signals | null; error?: string } | undefined;
+    let deadline: NodeJS.Timeout | undefined; let escalation: NodeJS.Timeout | undefined; let hardCleanup: NodeJS.Timeout | undefined; let directReapDeadline: NodeJS.Timeout | undefined;
+
+    const ownedRouteProcessIds = (): number[] | undefined => {
+      if (!supervised) return directChildExited || child.exitCode !== null || child.signalCode !== null ? [] : childPid === undefined ? undefined : [childPid];
+      try { return asyncJobTokenProcessIds(processToken); } catch { return undefined; }
+    };
+    const sendSupervisorMessage = (message: { type: "signal"; signal: "SIGTERM" | "SIGKILL" } | { type: "exit" }): boolean => {
+      if (!supervised || directChildExited || child.exitCode !== null || child.signalCode !== null || !child.connected) return false;
+      try { child.send(message, () => {}); return true; } catch { return false; }
+    };
+    const signalOwnedProcess = (signal: "SIGTERM" | "SIGKILL"): boolean => {
+      if (supervised) return sendSupervisorMessage({ type: "signal", signal });
+      if (directChildExited || child.exitCode !== null || child.signalCode !== null) return false;
+      try { return child.kill(signal); } catch { return false; }
+    };
+    const requestSupervisorExit = (): void => {
+      if (!supervised || supervisorExitRequested || directChildExited) return;
+      supervisorExitRequested = true;
+      if (!sendSupervisorMessage({ type: "exit" }) && !stopping) stop(new Error("Worker Beads route supervisor could not confirm a clean exit."));
+    };
+    const routeExitError = (): Error | undefined => routeResult?.error
+      ? new Error(`Worker Beads route process failed: ${routeResult.error}`)
+      : routeResult && routeResult.code !== 0 ? new Error(`Worker Beads route process exited unsuccessfully (${routeResult.code ?? routeResult.signal ?? "unknown"}).`) : undefined;
+    const advanceCompletedRoute = (): void => {
+      if (!supervised || !routeResult || settled) return;
+      const owned = ownedRouteProcessIds();
+      if (owned?.length === 0) { requestSupervisorExit(); return; }
+      if (!stopping) stop(new Error(owned ? "Worker Beads route process exited while attributable descendants remained." : "Worker Beads route descendant ownership could not be confirmed."));
+    };
+    const cleanupError = (directReapUnconfirmed = false): Error => new Error(`${stopping?.message ?? "Worker Beads route resolution stopped."} Attributable route-process cleanup could not be confirmed before its bounded deadline.${directReapUnconfirmed ? " Direct supervisor reaping also remained unconfirmed." : ""}`);
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      if (deadline) clearTimeout(deadline);
+      if (escalation) clearTimeout(escalation);
+      if (hardCleanup) clearTimeout(hardCleanup);
+      if (directReapDeadline) clearTimeout(directReapDeadline);
+      options.signal?.removeEventListener("abort", onAbort);
+      stdoutStream.off("data", onStdoutData); stderrStream.off("data", onStderrData);
+      child.off("error", onChildError); child.off("exit", onChildExit); child.off("close", onChildClose); child.off("message", onSupervisorMessage);
+      if (error) reject(error); else resolve(stdout.toString("utf8"));
+    };
+    const hardSettle = (): void => {
+      if (settled || !stopping) return;
+      const directExited = directChildExited || child.exitCode !== null || child.signalCode !== null;
+      if (directExited && stdioClosed && ownedRouteProcessIds()?.length === 0) return finish(stopping);
+      cleanupUnconfirmed = cleanupError();
+      stdoutStream.destroy(); stderrStream.destroy();
+      if (directExited) return finish(cleanupUnconfirmed);
+      try { child.kill("SIGKILL"); } catch {}
+      directReapDeadline = setTimeout(() => finish(cleanupError(true)), killGraceMs);
+    };
+    const stop = (error: Error): void => {
+      if (stopping || settled) return;
+      stopping = error;
+      signalOwnedProcess("SIGTERM");
+      escalation = setTimeout(() => {
+        if (settled) return;
+        signalOwnedProcess("SIGKILL");
+        hardCleanup = setTimeout(hardSettle, killGraceMs);
+      }, killGraceMs);
+    };
+    const onAbort = (): void => stop(new Error("Worker Beads route resolution was cancelled."));
+    const onStdoutData = (chunk: Buffer): void => {
+      if (stopping) return;
+      stdout = Buffer.concat([stdout, chunk]);
+      if (stdout.length > MAX_BEADS_ROUTE_OUTPUT_BYTES) stop(new Error("Worker Beads route output exceeded its bounded limit."));
+    };
+    const onStderrData = (chunk: Buffer): void => {
+      if (stopping) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > MAX_BEADS_ROUTE_OUTPUT_BYTES) stop(new Error("Worker Beads route diagnostics exceeded their bounded limit."));
+    };
+    const onSupervisorMessage = (message: unknown): void => {
+      if (!supervised || routeResult || !message || typeof message !== "object") return;
+      const value = message as { type?: unknown; code?: unknown; signal?: unknown; error?: unknown };
+      if (value.type !== "route-complete" || value.code !== null && typeof value.code !== "number" || value.signal !== null && typeof value.signal !== "string" || value.error !== undefined && typeof value.error !== "string") return;
+      routeResult = { code: value.code as number | null, signal: value.signal as NodeJS.Signals | null, ...(typeof value.error === "string" ? { error: value.error } : {}) };
+      advanceCompletedRoute();
+    };
+    const onChildError = (error: Error): void => {
+      const processError = new Error(`Worker Beads route supervisor failed: ${error.message}`);
+      if (childPid !== undefined) { if (!stopping) stop(processError); return; }
+      finish(stopping ?? processError);
+    };
+    const onChildExit = (): void => { directChildExited = true; if (cleanupUnconfirmed && stdioClosed) finish(cleanupUnconfirmed); };
+    const onChildClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+      stdioClosed = true;
+      const owned = ownedRouteProcessIds();
+      if (stopping) { if (owned?.length === 0) finish(cleanupUnconfirmed ?? stopping); return; }
+      if (!supervised) return finish(code === 0 ? undefined : new Error(`Worker Beads route process exited unsuccessfully (${code ?? signal ?? "unknown"}).`));
+      if (!routeResult) return stop(new Error(`Worker Beads route supervisor exited before reporting the route process (${code ?? signal ?? "unknown"}).`));
+      if (owned?.length !== 0) return stop(new Error(owned ? "Worker Beads route supervisor exited while attributable descendants remained." : "Worker Beads route descendant ownership could not be confirmed."));
+      finish(routeExitError());
+    };
+
+    stdoutStream.on("data", onStdoutData); stderrStream.on("data", onStderrData);
+    child.once("error", onChildError); child.once("exit", onChildExit); child.once("close", onChildClose);
+    if (supervised) child.on("message", onSupervisorMessage);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
+    if (!stopping) deadline = setTimeout(() => stop(new Error(`Worker Beads route resolution timed out after ${timeoutMs}ms.`)), timeoutMs);
+  });
+  let value: { prefix?: unknown; path?: unknown; database_path?: unknown };
+  try { value = JSON.parse(output) as typeof value; }
+  catch { throw new Error("Managed workers require a valid central personal Beads route response."); }
+  return validateWorkerBeadsRoute({ prefix: value.prefix, path: value.path, databasePath: value.database_path });
+}
+export function validateWorkerBeadsRoute(value: { prefix?: unknown; path?: unknown; databasePath?: unknown }): WorkerBeadsRoute {
+  if (value.prefix !== "personal" || typeof value.path !== "string" || typeof value.databasePath !== "string") throw new Error("Managed workers require the central personal Beads route.");
+  const resolvedPath = path.resolve(value.path); const ambientPath = process.env.BEADS_DIR?.trim();
+  if (!ambientPath || path.resolve(ambientPath) !== resolvedPath) throw new Error(`Managed workers require ambient BEADS_DIR to match the central route ${resolvedPath}.`);
+  return { prefix: "personal", path: resolvedPath, databasePath: path.resolve(value.databasePath) };
+}
 export { resolveExecutable };
 export function resolveWorkerHostScript(): string { return resolvePackageScript("worker-host.mjs"); }
 export function resolveSandboxShimScript(): string { return resolvePackageScript("worker-sbx-rpc.mjs"); }
+function resolveWorkerRouteSupervisorScript(): string { return resolvePackageScript("worker-route-supervisor.mjs"); }
 function resolvePackageScript(name: string): string { let current = path.dirname(fileURLToPath(import.meta.url)); while (true) { const candidate = path.join(current, "scripts", name); if (existsSync(candidate)) return candidate; const parent = path.dirname(current); if (parent === current) throw new Error(`Worker script ${name} is missing above ${fileURLToPath(import.meta.url)}.`); current = parent; } }
 function parseModelSelection(value: string): { provider: string; model: string; thinkingLevel: any } { const slash = value.indexOf("/"); const colon = value.lastIndexOf(":"); if (slash < 1 || colon <= slash + 1) throw new Error(`Invalid persisted model selection: ${value}.`); return { provider: value.slice(0, slash), model: value.slice(slash + 1, colon), thinkingLevel: value.slice(colon + 1) }; }
