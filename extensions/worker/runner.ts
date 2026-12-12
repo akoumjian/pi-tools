@@ -103,10 +103,11 @@ export async function resolveWorkerBeadsRouteAsync(bdPath: string, cwd: string, 
   const output = await new Promise<string>((resolve, reject) => {
     const supervised = process.platform !== "win32";
     const processToken = randomUUID();
-    const supervisorEnv = { ...process.env }; delete supervisorEnv.PI_WORKER_JOB_TOKEN;
+    const supervisorEnv = { ...process.env }; delete supervisorEnv.PI_WORKER_JOB_TOKEN; delete supervisorEnv.BD_DISABLE_EVENT_FLUSH;
+    const directRouteEnv = { ...process.env, BD_DISABLE_EVENT_FLUSH: "1" };
     const child = supervised
       ? spawn(process.execPath, [resolveWorkerRouteSupervisorScript(), bdPath, processToken], { cwd, env: supervisorEnv, stdio: ["ignore", "pipe", "pipe", "ipc"], detached: true })
-      : spawn(bdPath, ["where", "--json"], { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+      : spawn(bdPath, ["where", "--json"], { cwd, env: directRouteEnv, stdio: ["ignore", "pipe", "pipe"] });
     const childPid = child.pid; const stdoutStream = child.stdout!; const stderrStream = child.stderr!;
     let stdout = Buffer.alloc(0); let stderrBytes = 0; let stopping: Error | undefined; let cleanupUnconfirmed: Error | undefined; let settled = false; let directChildExited = false; let stdioClosed = false; let supervisorExitRequested = false;
     let routeResult: { code: number | null; signal: NodeJS.Signals | null; error?: string } | undefined;

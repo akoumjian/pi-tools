@@ -13,7 +13,7 @@ process.on("SIGTERM", () => {});
 
 const route = spawn(bdPath, ["where", "--json"], {
   cwd: process.cwd(),
-  env: { ...process.env, PI_WORKER_JOB_TOKEN: processToken },
+  env: { ...process.env, PI_WORKER_JOB_TOKEN: processToken, BD_DISABLE_EVENT_FLUSH: "1" },
   stdio: ["ignore", "pipe", "pipe"]
 });
 route.stdout.pipe(process.stdout, { end: false });

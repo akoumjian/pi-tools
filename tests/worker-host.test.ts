@@ -33,7 +33,7 @@ async function withBeadsDir<T>(directory: string, run: () => Promise<T>): Promis
 function processExists(pid: number): boolean { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; } }
 async function waitForProcessesGone(pids: number[], timeoutMs = 1_000): Promise<void> { const deadline = Date.now() + timeoutMs; while (pids.some(processExists) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); }
 async function releaseWithExactKit(root: string): Promise<WorkerSandboxRelease> { const directory=path.join(root,"kit"),spec=`name: pi-worker\nservices:\n  image: ${release.image.reference}\n`;await mkdir(directory);await writeFile(path.join(directory,"spec.yaml"),spec);const hash=createHash("sha256").update("spec.yaml").update("\0").update(spec).update("\0").digest("hex");const archive=path.join(root,"image.tar");await writeFile(archive,"local image");await chmod(archive,0o400);return{...release,image:{...release.image,archive:{reference:archive,sha256:createHash("sha256").update("local image").digest("hex")}},kit:{reference:await realpath(directory),sha256:hash}}; }
-async function withPlatform(value: NodeJS.Platform, run: () => Promise<void>): Promise<void> { const descriptor = Object.getOwnPropertyDescriptor(process, "platform"); if (!descriptor) throw new Error("process.platform descriptor is unavailable"); Object.defineProperty(process, "platform", { ...descriptor, value }); try { await run(); } finally { Object.defineProperty(process, "platform", descriptor); } }
+async function withPlatform<T>(value: NodeJS.Platform, run: () => Promise<T>): Promise<T> { const descriptor = Object.getOwnPropertyDescriptor(process, "platform"); if (!descriptor) throw new Error("process.platform descriptor is unavailable"); Object.defineProperty(process, "platform", { ...descriptor, value }); try { return await run(); } finally { Object.defineProperty(process, "platform", descriptor); } }
 
 test("bounded asynchronous Beads route resolution validates exact central identity", async () => temp(async (root) => {
   const beads = path.join(root, "beads"), database = path.join(beads, ".beads", "embeddeddolt"), fake = path.join(root, "bd"); await mkdir(beads);
@@ -41,6 +41,27 @@ test("bounded asynchronous Beads route resolution validates exact central identi
   await withBeadsDir(beads, async () => assert.deepEqual(await resolveWorkerBeadsRouteAsync(fake, root), { prefix: "personal", path: beads, databasePath: database }));
   await writeFile(fake, "#!/bin/sh\nprintf '%s\\n' '{}'"); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root)), /central personal Beads route/);
   await writeFile(fake, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ prefix: "personal", path: path.join(root, "other"), database_path: database })}'`); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root)), /ambient BEADS_DIR/);
+}));
+
+test("Beads route suppresses only its exact child event flusher in supervised and direct paths", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"); await mkdir(beads);
+  const route = JSON.stringify({ prefix: "personal", path: beads, database_path: path.join(beads, ".beads", "embeddeddolt") });
+  const before = process.env.BD_DISABLE_EVENT_FLUSH; process.env.BD_DISABLE_EVENT_FLUSH = "parent-sentinel"; const helperPidFiles: string[] = [];
+  const run = async (name: string, direct: boolean): Promise<void> => {
+    const fake = path.join(root, `bd-${name}`), observedFile = path.join(root, `observed-${name}`), helperPidFile = path.join(root, `helper-${name}`); helperPidFiles.push(helperPidFile);
+    await writeFile(fake, `#!/bin/sh\nprintf '%s' "$BD_DISABLE_EVENT_FLUSH" > ${JSON.stringify(observedFile)}\nif [ "$BD_DISABLE_EVENT_FLUSH" != 1 ]; then\n  ( trap '' TERM; exec >/dev/null 2>&1; sleep 5 ) &\n  printf '%s' "$!" > ${JSON.stringify(helperPidFile)}\nfi\nprintf '%s\\n' '${route}'\n`); await chmod(fake, 0o755);
+    const resolve = () => withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 5_000, killGraceMs: 30 }));
+    const resolved = direct ? await withPlatform("win32", resolve) : await resolve();
+    assert.deepEqual(resolved, { prefix: "personal", path: beads, databasePath: path.join(beads, ".beads", "embeddeddolt") }); assert.equal(await readFile(observedFile, "utf8"), "1"); assert.equal(existsSync(helperPidFile), false, `${name} must suppress the detached event flusher`);
+  };
+  try {
+    await run("supervised", false); await run("direct", true);
+    assert.equal(process.env.BD_DISABLE_EVENT_FLUSH, "parent-sentinel");
+    assert.equal(execFileSync(process.execPath, ["-e", "process.stdout.write(process.env.BD_DISABLE_EVENT_FLUSH || '')"], { encoding: "utf8" }), "parent-sentinel", "unrelated subprocesses must retain the parent environment");
+  } finally {
+    if (before === undefined) delete process.env.BD_DISABLE_EVENT_FLUSH; else process.env.BD_DISABLE_EVENT_FLUSH = before;
+    for (const pidFile of helperPidFiles) if (existsSync(pidFile)) { const pid = Number(await readFile(pidFile, "utf8")); try { process.kill(pid, "SIGKILL"); } catch {} await waitForProcessesGone([pid]); }
+  }
 }));
 
 test("Beads route timeout still terminates descendants after the group leader exits first", async () => temp(async (root) => {
