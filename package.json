@@ -85,6 +85,7 @@
     "scripts/review-provider-context.mjs",
     "scripts/worker-rpc/",
     "scripts/worker-host.mjs",
-    "scripts/worker-sbx-rpc.mjs"
+    "scripts/worker-sbx-rpc.mjs",
+    "scripts/worker-route-supervisor.mjs"
   ]
 }

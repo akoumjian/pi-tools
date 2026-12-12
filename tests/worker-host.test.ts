@@ -47,7 +47,7 @@ test("Beads route timeout still terminates descendants after the group leader ex
   const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
   const route = JSON.stringify({ prefix: "personal", path: beads, database_path: path.join(beads, ".beads", "embeddeddolt") });
   await writeFile(fake, `#!/bin/sh\nsleep 5 &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nprintf '%s\\n' '${route}'\nexit 0\n`); await chmod(fake, 0o755);
-  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 60, killGraceMs: 30 })), /timed out after 60ms/);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /timed out after 200ms/);
   const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
   assert.equal(pids.every((pid) => !processExists(pid)), true, "leader-exit-first process group must be gone before rejection"); assert.ok(Date.now() - startedAt < 1_000, "leader-exit-first cleanup must remain bounded");
 }));
@@ -55,7 +55,7 @@ test("Beads route timeout still terminates descendants after the group leader ex
 test("Beads route timeout escalates after TERM exits the leader but a same-group child resists", async () => temp(async (root) => {
   const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
   await writeFile(fake, `#!/bin/sh\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
-  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 60, killGraceMs: 30 })), /timed out after 60ms/);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /timed out after 200ms/);
   const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
   assert.equal(pids.every((pid) => !processExists(pid)), true, "TERM-resistant same-group child must be SIGKILLed before rejection"); assert.ok(Date.now() - startedAt < 1_000, "TERM escalation must remain bounded");
 }));
@@ -63,7 +63,7 @@ test("Beads route timeout escalates after TERM exits the leader but a same-group
 test("Beads route timeout does not leave a resistant same-group child after it closes inherited pipes", async () => temp(async (root) => {
   const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
   await writeFile(fake, `#!/bin/sh\n( trap '' TERM; exec >/dev/null 2>&1; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
-  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 60, killGraceMs: 30 })), /timed out after 60ms/);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /timed out after 200ms/);
   const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
   assert.equal(pids.every((pid) => !processExists(pid)), true, "closed-pipe descendant must not escape process-group cleanup"); assert.ok(Date.now() - startedAt < 1_000);
 }));
@@ -83,11 +83,28 @@ test("Beads route hard settlement closes leaked pipes without signalling an esca
   await writeFile(fake, `#!/bin/sh\nsetsid sh -c 'trap "" TERM; printf "%s" "$$" > "$1"; sleep 5' sh ${JSON.stringify(escapedPidFile)} &\nescaped=$!\nprintf '%s %s' "$$" "$escaped" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
   let escapedPid = 0;
   try {
-    const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 60, killGraceMs: 30 })), /cleanup could not be confirmed/);
+    const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /cleanup could not be confirmed/);
     const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); escapedPid = Number((await readFile(escapedPidFile, "utf8")).trim()); await waitForProcessesGone([pids[0]!]);
     assert.equal(processExists(pids[0]!), false, "direct route child must be reaped before hard settlement"); assert.ok(Date.now() - startedAt < 1_000, "leaked output pipes must not defeat the cleanup deadline");
   } finally {
     if (escapedPid > 0) { try { process.kill(-escapedPid, "SIGKILL"); } catch {} try { process.kill(escapedPid, "SIGKILL"); } catch {} await waitForProcessesGone([escapedPid]); assert.equal(processExists(escapedPid), false, "escaped fixture leader must be cleaned by the test"); }
+  }
+}));
+
+test("route supervision never carries a stale numeric PGID after the inner leader exits", { skip: process.platform !== "linux" }, async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"), escapedPidFile = path.join(root, "escaped-pid"); await mkdir(beads);
+  const route = JSON.stringify({ prefix: "personal", path: beads, database_path: path.join(beads, ".beads", "embeddeddolt") });
+  await writeFile(fake, `#!/bin/sh\nsetsid sh -c 'trap "" TERM; printf "%s" "$$" > "$1"; sleep 5' sh ${JSON.stringify(escapedPidFile)} &\nescaped=$!\nprintf '%s %s' "$$" "$escaped" > ${JSON.stringify(pidFile)}\nprintf '%s\\n' '${route}'\nexit 0\n`); await chmod(fake, 0o755);
+  const originalKill = process.kill; const parentGroupSignals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []; let escapedPid = 0;
+  (process as any).kill = ((pid: number, signal?: NodeJS.Signals | number) => { if (pid < 0 && signal !== 0) parentGroupSignals.push({ pid, signal }); return originalKill(pid, signal as NodeJS.Signals | number); });
+  try {
+    await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /cleanup could not be confirmed/);
+  } finally { (process as any).kill = originalKill; }
+  try {
+    const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); escapedPid = Number((await readFile(escapedPidFile, "utf8")).trim()); await waitForProcessesGone([pids[0]!]);
+    assert.deepEqual(parentGroupSignals, [], "the parent must signal only through the live in-group supervisor, never a retained numeric PGID"); assert.equal(processExists(pids[0]!), false); assert.equal(processExists(escapedPid), true, "an unattributable escaped fixture remains for explicit test cleanup");
+  } finally {
+    if (escapedPid > 0) { try { originalKill(-escapedPid, "SIGKILL"); } catch {} try { originalKill(escapedPid, "SIGKILL"); } catch {} await waitForProcessesGone([escapedPid]); assert.equal(processExists(escapedPid), false); }
   }
 }));
 

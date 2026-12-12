@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { startManagedAsyncJob, type ManagedAsyncJobHandle } from "../async-shell/index.js";
 import { resolveExecutable } from "../_shared/executable.js";
 import { assertSubagentRouteAllowed } from "../_shared/model-spec.js";
+import { asyncJobTokenProcessIds } from "../_shared/async-job.js";
 import { workerHostJobIdentity } from "../_shared/worker-host-job.js";
 import type { WorkerRole } from "./registry.js";
 import type { WorkerSandboxReference } from "./sandbox.js";
@@ -100,38 +101,45 @@ export async function resolveWorkerBeadsRouteAsync(bdPath: string, cwd: string, 
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(killGraceMs) || killGraceMs <= 0) throw new Error("Worker Beads route bounds must be positive safe integers.");
   if (options.signal?.aborted) throw new Error("Worker Beads route resolution was cancelled before it started.");
   const output = await new Promise<string>((resolve, reject) => {
-    const grouped = process.platform !== "win32";
-    const child = spawn(bdPath, ["where", "--json"], { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"], detached: grouped });
-    const childPid = child.pid;
-    let stdout = Buffer.alloc(0); let stderrBytes = 0; let stopping: Error | undefined; let cleanupUnconfirmed: Error | undefined; let settled = false; let directChildExited = false; let stdioClosed = false;
-    let groupSignalAllowed = grouped && childPid !== undefined;
+    const supervised = process.platform !== "win32";
+    const processToken = randomUUID();
+    const supervisorEnv = { ...process.env }; delete supervisorEnv.PI_WORKER_JOB_TOKEN;
+    const child = supervised
+      ? spawn(process.execPath, [resolveWorkerRouteSupervisorScript(), bdPath, processToken], { cwd, env: supervisorEnv, stdio: ["ignore", "pipe", "pipe", "ipc"], detached: true })
+      : spawn(bdPath, ["where", "--json"], { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"] });
+    const childPid = child.pid; const stdoutStream = child.stdout!; const stderrStream = child.stderr!;
+    let stdout = Buffer.alloc(0); let stderrBytes = 0; let stopping: Error | undefined; let cleanupUnconfirmed: Error | undefined; let settled = false; let directChildExited = false; let stdioClosed = false; let supervisorExitRequested = false;
+    let routeResult: { code: number | null; signal: NodeJS.Signals | null; error?: string } | undefined;
     let deadline: NodeJS.Timeout | undefined; let escalation: NodeJS.Timeout | undefined; let hardCleanup: NodeJS.Timeout | undefined; let directReapDeadline: NodeJS.Timeout | undefined;
 
-    const signalOwnedProcess = (signal: NodeJS.Signals): boolean => {
-      if (childPid === undefined) return false;
-      try {
-        if (grouped) {
-          if (!groupSignalAllowed) return false;
-          process.kill(-childPid, signal);
-          return true;
-        }
-        if (directChildExited || child.exitCode !== null || child.signalCode !== null) return false;
-        return child.kill(signal);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-        if (grouped) groupSignalAllowed = false;
-        return false;
-      }
+    const ownedRouteProcessIds = (): number[] | undefined => {
+      if (!supervised) return directChildExited || child.exitCode !== null || child.signalCode !== null ? [] : childPid === undefined ? undefined : [childPid];
+      try { return asyncJobTokenProcessIds(processToken); } catch { return undefined; }
     };
-    const ownedGroupStillExists = (): boolean => {
-      if (!grouped || childPid === undefined || !groupSignalAllowed) return false;
-      try { process.kill(-childPid, 0); return true; }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ESRCH") { groupSignalAllowed = false; return false; }
-        return true;
-      }
+    const sendSupervisorMessage = (message: { type: "signal"; signal: "SIGTERM" | "SIGKILL" } | { type: "exit" }): boolean => {
+      if (!supervised || directChildExited || child.exitCode !== null || child.signalCode !== null || !child.connected) return false;
+      try { child.send(message, () => {}); return true; } catch { return false; }
     };
-    const cleanupError = (directReapUnconfirmed = false): Error => new Error(`${stopping?.message ?? "Worker Beads route resolution stopped."} Process-group cleanup could not be confirmed before its bounded deadline.${directReapUnconfirmed ? " Direct child reaping also remained unconfirmed." : ""}`);
+    const signalOwnedProcess = (signal: "SIGTERM" | "SIGKILL"): boolean => {
+      if (supervised) return sendSupervisorMessage({ type: "signal", signal });
+      if (directChildExited || child.exitCode !== null || child.signalCode !== null) return false;
+      try { return child.kill(signal); } catch { return false; }
+    };
+    const requestSupervisorExit = (): void => {
+      if (!supervised || supervisorExitRequested || directChildExited) return;
+      supervisorExitRequested = true;
+      if (!sendSupervisorMessage({ type: "exit" }) && !stopping) stop(new Error("Worker Beads route supervisor could not confirm a clean exit."));
+    };
+    const routeExitError = (): Error | undefined => routeResult?.error
+      ? new Error(`Worker Beads route process failed: ${routeResult.error}`)
+      : routeResult && routeResult.code !== 0 ? new Error(`Worker Beads route process exited unsuccessfully (${routeResult.code ?? routeResult.signal ?? "unknown"}).`) : undefined;
+    const advanceCompletedRoute = (): void => {
+      if (!supervised || !routeResult || settled) return;
+      const owned = ownedRouteProcessIds();
+      if (owned?.length === 0) { requestSupervisorExit(); return; }
+      if (!stopping) stop(new Error(owned ? "Worker Beads route process exited while attributable descendants remained." : "Worker Beads route descendant ownership could not be confirmed."));
+    };
+    const cleanupError = (directReapUnconfirmed = false): Error => new Error(`${stopping?.message ?? "Worker Beads route resolution stopped."} Attributable route-process cleanup could not be confirmed before its bounded deadline.${directReapUnconfirmed ? " Direct supervisor reaping also remained unconfirmed." : ""}`);
     const finish = (error?: Error): void => {
       if (settled) return;
       settled = true;
@@ -140,16 +148,16 @@ export async function resolveWorkerBeadsRouteAsync(bdPath: string, cwd: string, 
       if (hardCleanup) clearTimeout(hardCleanup);
       if (directReapDeadline) clearTimeout(directReapDeadline);
       options.signal?.removeEventListener("abort", onAbort);
-      child.stdout.off("data", onStdoutData); child.stderr.off("data", onStderrData);
-      child.off("error", onChildError); child.off("exit", onChildExit); child.off("close", onChildClose);
+      stdoutStream.off("data", onStdoutData); stderrStream.off("data", onStderrData);
+      child.off("error", onChildError); child.off("exit", onChildExit); child.off("close", onChildClose); child.off("message", onSupervisorMessage);
       if (error) reject(error); else resolve(stdout.toString("utf8"));
     };
     const hardSettle = (): void => {
       if (settled || !stopping) return;
       const directExited = directChildExited || child.exitCode !== null || child.signalCode !== null;
-      if (directExited && stdioClosed && !ownedGroupStillExists()) return finish(stopping);
+      if (directExited && stdioClosed && ownedRouteProcessIds()?.length === 0) return finish(stopping);
       cleanupUnconfirmed = cleanupError();
-      child.stdout.destroy(); child.stderr.destroy();
+      stdoutStream.destroy(); stderrStream.destroy();
       if (directExited) return finish(cleanupUnconfirmed);
       try { child.kill("SIGKILL"); } catch {}
       directReapDeadline = setTimeout(() => finish(cleanupError(true)), killGraceMs);
@@ -157,10 +165,10 @@ export async function resolveWorkerBeadsRouteAsync(bdPath: string, cwd: string, 
     const stop = (error: Error): void => {
       if (stopping || settled) return;
       stopping = error;
-      try { signalOwnedProcess("SIGTERM"); } catch {}
+      signalOwnedProcess("SIGTERM");
       escalation = setTimeout(() => {
         if (settled) return;
-        try { signalOwnedProcess("SIGKILL"); } catch {}
+        signalOwnedProcess("SIGKILL");
         hardCleanup = setTimeout(hardSettle, killGraceMs);
       }, killGraceMs);
     };
@@ -175,25 +183,32 @@ export async function resolveWorkerBeadsRouteAsync(bdPath: string, cwd: string, 
       stderrBytes += chunk.length;
       if (stderrBytes > MAX_BEADS_ROUTE_OUTPUT_BYTES) stop(new Error("Worker Beads route diagnostics exceeded their bounded limit."));
     };
+    const onSupervisorMessage = (message: unknown): void => {
+      if (!supervised || routeResult || !message || typeof message !== "object") return;
+      const value = message as { type?: unknown; code?: unknown; signal?: unknown; error?: unknown };
+      if (value.type !== "route-complete" || value.code !== null && typeof value.code !== "number" || value.signal !== null && typeof value.signal !== "string" || value.error !== undefined && typeof value.error !== "string") return;
+      routeResult = { code: value.code as number | null, signal: value.signal as NodeJS.Signals | null, ...(typeof value.error === "string" ? { error: value.error } : {}) };
+      advanceCompletedRoute();
+    };
     const onChildError = (error: Error): void => {
-      const processError = new Error(`Worker Beads route process failed: ${error.message}`);
+      const processError = new Error(`Worker Beads route supervisor failed: ${error.message}`);
       if (childPid !== undefined) { if (!stopping) stop(processError); return; }
       finish(stopping ?? processError);
     };
-    const onChildExit = (): void => {
-      directChildExited = true;
-      if (cleanupUnconfirmed) finish(cleanupUnconfirmed);
-    };
+    const onChildExit = (): void => { directChildExited = true; if (cleanupUnconfirmed && stdioClosed) finish(cleanupUnconfirmed); };
     const onChildClose = (code: number | null, signal: NodeJS.Signals | null): void => {
       stdioClosed = true;
-      if (stopping) { if (!ownedGroupStillExists()) finish(cleanupUnconfirmed ?? stopping); return; }
-      const exitError = code === 0 ? undefined : new Error(`Worker Beads route process exited unsuccessfully (${code ?? signal ?? "unknown"}).`);
-      if (ownedGroupStillExists()) return stop(exitError ?? new Error("Worker Beads route process exited while descendants remained in its process group."));
-      finish(exitError);
+      const owned = ownedRouteProcessIds();
+      if (stopping) { if (owned?.length === 0) finish(cleanupUnconfirmed ?? stopping); return; }
+      if (!supervised) return finish(code === 0 ? undefined : new Error(`Worker Beads route process exited unsuccessfully (${code ?? signal ?? "unknown"}).`));
+      if (!routeResult) return stop(new Error(`Worker Beads route supervisor exited before reporting the route process (${code ?? signal ?? "unknown"}).`));
+      if (owned?.length !== 0) return stop(new Error(owned ? "Worker Beads route supervisor exited while attributable descendants remained." : "Worker Beads route descendant ownership could not be confirmed."));
+      finish(routeExitError());
     };
 
-    child.stdout.on("data", onStdoutData); child.stderr.on("data", onStderrData);
+    stdoutStream.on("data", onStdoutData); stderrStream.on("data", onStderrData);
     child.once("error", onChildError); child.once("exit", onChildExit); child.once("close", onChildClose);
+    if (supervised) child.on("message", onSupervisorMessage);
     options.signal?.addEventListener("abort", onAbort, { once: true });
     if (options.signal?.aborted) onAbort();
     if (!stopping) deadline = setTimeout(() => stop(new Error(`Worker Beads route resolution timed out after ${timeoutMs}ms.`)), timeoutMs);
@@ -212,5 +227,6 @@ export function validateWorkerBeadsRoute(value: { prefix?: unknown; path?: unkno
 export { resolveExecutable };
 export function resolveWorkerHostScript(): string { return resolvePackageScript("worker-host.mjs"); }
 export function resolveSandboxShimScript(): string { return resolvePackageScript("worker-sbx-rpc.mjs"); }
+function resolveWorkerRouteSupervisorScript(): string { return resolvePackageScript("worker-route-supervisor.mjs"); }
 function resolvePackageScript(name: string): string { let current = path.dirname(fileURLToPath(import.meta.url)); while (true) { const candidate = path.join(current, "scripts", name); if (existsSync(candidate)) return candidate; const parent = path.dirname(current); if (parent === current) throw new Error(`Worker script ${name} is missing above ${fileURLToPath(import.meta.url)}.`); current = parent; } }
 function parseModelSelection(value: string): { provider: string; model: string; thinkingLevel: any } { const slash = value.indexOf("/"); const colon = value.lastIndexOf(":"); if (slash < 1 || colon <= slash + 1) throw new Error(`Invalid persisted model selection: ${value}.`); return { provider: value.slice(0, slash), model: value.slice(slash + 1, colon), thinkingLevel: value.slice(colon + 1) }; }
