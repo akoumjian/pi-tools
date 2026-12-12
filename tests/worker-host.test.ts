@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { resolveWorkerSandboxPlatform } from "../extensions/_shared/worker-platform.js";
-import { buildWorkerRpcArgs, type WorkerHostConfig } from "../extensions/worker/runner.js";
+import { buildWorkerRpcArgs, resolveWorkerBeadsRouteAsync, type WorkerHostConfig } from "../extensions/worker/runner.js";
 import { assertWorkerSandboxReference, createWorkerSandboxAsync, MAX_WORKER_SANDBOX_RESOURCES, planWorkerSandbox, resolveWorkerSandboxResources, settleWorkerSandboxAsync, WORKER_SANDBOX_CPU_LIMIT, WORKER_SANDBOX_MEMORY_LIMIT, type WorkerSandboxRelease } from "../extensions/worker/sandbox.js";
 import { createReviewWorkspaceOverlayAsync, planReviewWorkspaceOverlay } from "../extensions/worker/review-workspace.js";
 
@@ -29,8 +29,34 @@ const runtimeJson = JSON.stringify({ protocolVersion: 1, stagedLockSha256: "e".r
 const release: WorkerSandboxRelease = { schemaVersion: 2, protocolVersion: 1, releaseOrdinal: 1, status: "approved", kit: { reference: "/immutable/pi-kit", sha256: "a".repeat(64) }, image: { reference: `pi-managed-worker:sha256-${"b".repeat(64)}`, digest: "b".repeat(64), archive: { reference: "/immutable/worker.tar", sha256: "f".repeat(64) } }, sandbox: { version: "v0.49.1", buildCommit: "c5b19951af121b439800029695f88bf1139a0b0b" }, revisions, guest: { stagedLockSha256: "e".repeat(64), piCli: "/usr/local/bin/pi", rpcLauncher: "/opt/pi-worker/launch.mjs", codingAgentDir: "/run/pi-worker/agent", resourceManifestSha256: "c".repeat(64), runtimeProvenanceSha256: createHash("sha256").update(runtimeJson).digest("hex"), extensionPaths, searxngUrl: "http://host.docker.internal:18888" } };
 
 async function temp(run: (root: string) => Promise<void>) { const root = await mkdtemp(path.join(tmpdir(), "pi-worker-sbx-")); try { await run(root); } finally { await rm(root, { recursive: true, force: true }); } }
+async function withBeadsDir<T>(directory: string, run: () => Promise<T>): Promise<T> { const before = process.env.BEADS_DIR; process.env.BEADS_DIR = directory; try { return await run(); } finally { if (before === undefined) delete process.env.BEADS_DIR; else process.env.BEADS_DIR = before; } }
+function processExists(pid: number): boolean { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; } }
 async function releaseWithExactKit(root: string): Promise<WorkerSandboxRelease> { const directory=path.join(root,"kit"),spec=`name: pi-worker\nservices:\n  image: ${release.image.reference}\n`;await mkdir(directory);await writeFile(path.join(directory,"spec.yaml"),spec);const hash=createHash("sha256").update("spec.yaml").update("\0").update(spec).update("\0").digest("hex");const archive=path.join(root,"image.tar");await writeFile(archive,"local image");await chmod(archive,0o400);return{...release,image:{...release.image,archive:{reference:archive,sha256:createHash("sha256").update("local image").digest("hex")}},kit:{reference:await realpath(directory),sha256:hash}}; }
 async function withPlatform(value: NodeJS.Platform, run: () => Promise<void>): Promise<void> { const descriptor = Object.getOwnPropertyDescriptor(process, "platform"); if (!descriptor) throw new Error("process.platform descriptor is unavailable"); Object.defineProperty(process, "platform", { ...descriptor, value }); try { await run(); } finally { Object.defineProperty(process, "platform", descriptor); } }
+
+test("bounded asynchronous Beads route resolution validates exact central identity", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), database = path.join(beads, ".beads", "embeddeddolt"), fake = path.join(root, "bd"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ prefix: "personal", path: "__BEADS__", database_path: "__DATABASE__" })}' | sed 's#__BEADS__#${beads}#;s#__DATABASE__#${database}#'\n`); await chmod(fake, 0o755);
+  await withBeadsDir(beads, async () => assert.deepEqual(await resolveWorkerBeadsRouteAsync(fake, root), { prefix: "personal", path: beads, databasePath: database }));
+  await writeFile(fake, "#!/bin/sh\nprintf '%s\\n' '{}'"); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root)), /central personal Beads route/);
+  await writeFile(fake, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ prefix: "personal", path: path.join(root, "other"), database_path: database })}'`); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root)), /ambient BEADS_DIR/);
+}));
+
+test("Beads route timeout terminates its exact process group before rejecting", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\ntrap '' TERM\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwait\n`); await chmod(fake, 0o755);
+  await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 40, killGraceMs: 30 })), /timed out after 40ms/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); assert.equal(pids.every((pid) => !processExists(pid)), true, "timed-out route process group must be reaped before rejection");
+}));
+
+test("Beads route cancellation terminates its exact process group before rejecting", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\ntrap '' TERM\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwait\n`); await chmod(fake, 0o755);
+  const controller = new AbortController(); const resolving = withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { signal: controller.signal, timeoutMs: 5_000, killGraceMs: 30 }));
+  for (let attempt = 0; attempt < 100 && !existsSync(pidFile); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(existsSync(pidFile), true); controller.abort(); await assert.rejects(resolving, /cancelled/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); assert.equal(pids.every((pid) => !processExists(pid)), true, "cancelled route process group must be reaped before rejection");
+}));
 
 test("Sandbox planning freezes exact runtime provenance and deterministic mounts", async () => temp(async (root) => {
   const workerRoot = path.join(root, "worker"); const codeRoot = path.join(root, "Code"); const input = path.join(root, "input.txt"); await mkdir(workerRoot); await mkdir(codeRoot); await writeFile(input, "evidence\n");

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -30,8 +30,12 @@ export type WorkerHostProcess = { version: 2; workerId: string; runId: string; p
 export type WorkerHostSettlement = { version: 1; workerId: string; runId: string; sessionId: string; resultFile: string; helloFile?: string; stateFile?: string; settledAt: string };
 export type LaunchWorkerHostInput = {
   record: WorkerLaunchRecord; prompt: string; resultFile: string; runDir: string; processFile: string; processNonce: string; hostJobRoot: string;
-  timeoutMs?: number; bdPath?: string; beadsRoute?: WorkerBeadsRoute; sandbox: WorkerSandboxReference; sbxPath: string;
+  timeoutMs?: number; bdPath?: string; beadsRoute: WorkerBeadsRoute; sandbox: WorkerSandboxReference; sbxPath: string;
 };
+export type ResolveWorkerBeadsRouteOptions = { signal?: AbortSignal; timeoutMs?: number; killGraceMs?: number };
+const MAX_BEADS_ROUTE_OUTPUT_BYTES = 64 * 1024;
+export const WORKER_BEADS_ROUTE_TIMEOUT_MS = 10_000;
+const WORKER_BEADS_ROUTE_KILL_GRACE_MS = 1_000;
 
 export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, input: LaunchWorkerHostInput): { handle: ManagedAsyncJobHandle; config: WorkerHostConfig; configFile: string } {
   const record = input.record; const route = parseModelSelection(record.modelSelection);
@@ -52,7 +56,7 @@ export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, i
     supervisionRoot, asyncJobRoot: path.join(record.workerRoot, "async-shell"), taskIds: [...record.taskIds], role: record.role, ...(record.cacheLineage ? { cacheLineage: record.cacheLineage } : {}),
     resultFile: input.resultFile, settledFile: path.join(input.runDir, "settled.json"), helloFile: path.join(input.runDir, "runtime-hello.json"), stateFile: path.join(input.runDir, "runtime-state.json"), processFile: input.processFile,
     processNonce: input.processNonce, hostConfigFile: configFile, cancellationFile: path.join(input.runDir, "cancel-request.json"), authorizationFile, launchManifestFile, launchManifestSha256: "", prompt: input.prompt,
-    provider: route.provider, model: route.model, thinkingLevel: route.thinkingLevel, bdPath, beadsRoute: input.beadsRoute ?? resolveBeadsRoute(bdPath, context.cwd),
+    provider: route.provider, model: route.model, thinkingLevel: route.thinkingLevel, bdPath, beadsRoute: validateWorkerBeadsRoute(input.beadsRoute),
     sandbox: input.sandbox, sandboxShimPath: resolveSandboxShimScript(), sbxPath: input.sbxPath, runtimeProvenance, rpcArgs: [], ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs })
   };
   config.rpcArgs = buildWorkerRpcArgs(config);
@@ -90,7 +94,66 @@ export function buildWorkerRpcArgs(config: WorkerHostConfig): string[] {
     "--no-approve", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-extensions",
     ...config.sandbox.extensionPaths.flatMap((extensionPath) => ["-e", extensionPath])];
 }
-export function resolveBeadsRoute(bdPath: string, cwd: string): WorkerBeadsRoute { const output = execFileSync(bdPath, ["where", "--json"], { cwd, env: process.env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }); const value = JSON.parse(output) as { prefix?: unknown; path?: unknown; database_path?: unknown }; if (value.prefix !== "personal" || typeof value.path !== "string" || typeof value.database_path !== "string") throw new Error("Managed workers require the central personal Beads route."); const resolvedPath = path.resolve(value.path); const ambientPath = process.env.BEADS_DIR?.trim(); if (!ambientPath || path.resolve(ambientPath) !== resolvedPath) throw new Error(`Managed workers require ambient BEADS_DIR to match the central route ${resolvedPath}.`); return { prefix: "personal", path: resolvedPath, databasePath: path.resolve(value.database_path) }; }
+export async function resolveWorkerBeadsRouteAsync(bdPath: string, cwd: string, options: ResolveWorkerBeadsRouteOptions = {}): Promise<WorkerBeadsRoute> {
+  const timeoutMs = options.timeoutMs ?? WORKER_BEADS_ROUTE_TIMEOUT_MS;
+  const killGraceMs = options.killGraceMs ?? WORKER_BEADS_ROUTE_KILL_GRACE_MS;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(killGraceMs) || killGraceMs <= 0) throw new Error("Worker Beads route bounds must be positive safe integers.");
+  if (options.signal?.aborted) throw new Error("Worker Beads route resolution was cancelled before it started.");
+  const output = await new Promise<string>((resolve, reject) => {
+    const grouped = process.platform !== "win32";
+    const child = spawn(bdPath, ["where", "--json"], { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"], detached: grouped });
+    let stdout = Buffer.alloc(0); let stderrBytes = 0; let stopping: Error | undefined; let settled = false;
+    let deadline: NodeJS.Timeout | undefined; let escalation: NodeJS.Timeout | undefined;
+    const signalChild = (signal: NodeJS.Signals): void => {
+      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+      try { if (grouped) process.kill(-child.pid, signal); else child.kill(signal); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    };
+    const stop = (error: Error): void => {
+      if (stopping) return;
+      stopping = error;
+      try { signalChild("SIGTERM"); } catch {}
+      escalation = setTimeout(() => { try { signalChild("SIGKILL"); } catch {} }, killGraceMs);
+    };
+    const onAbort = (): void => stop(new Error("Worker Beads route resolution was cancelled."));
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      if (deadline) clearTimeout(deadline);
+      if (escalation) clearTimeout(escalation);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (error) reject(error); else resolve(stdout.toString("utf8"));
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
+    deadline = setTimeout(() => stop(new Error(`Worker Beads route resolution timed out after ${timeoutMs}ms.`)), timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (stopping) return;
+      stdout = Buffer.concat([stdout, chunk]);
+      if (stdout.length > MAX_BEADS_ROUTE_OUTPUT_BYTES) stop(new Error("Worker Beads route output exceeded its bounded limit."));
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stopping) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > MAX_BEADS_ROUTE_OUTPUT_BYTES) stop(new Error("Worker Beads route diagnostics exceeded their bounded limit."));
+    });
+    child.once("error", (error) => finish(stopping ?? new Error(`Worker Beads route process failed: ${error.message}`)));
+    child.once("close", (code, signal) => {
+      if (stopping) return finish(stopping);
+      if (code !== 0) return finish(new Error(`Worker Beads route process exited unsuccessfully (${code ?? signal ?? "unknown"}).`));
+      finish();
+    });
+  });
+  let value: { prefix?: unknown; path?: unknown; database_path?: unknown };
+  try { value = JSON.parse(output) as typeof value; }
+  catch { throw new Error("Managed workers require a valid central personal Beads route response."); }
+  return validateWorkerBeadsRoute({ prefix: value.prefix, path: value.path, databasePath: value.database_path });
+}
+export function validateWorkerBeadsRoute(value: { prefix?: unknown; path?: unknown; databasePath?: unknown }): WorkerBeadsRoute {
+  if (value.prefix !== "personal" || typeof value.path !== "string" || typeof value.databasePath !== "string") throw new Error("Managed workers require the central personal Beads route.");
+  const resolvedPath = path.resolve(value.path); const ambientPath = process.env.BEADS_DIR?.trim();
+  if (!ambientPath || path.resolve(ambientPath) !== resolvedPath) throw new Error(`Managed workers require ambient BEADS_DIR to match the central route ${resolvedPath}.`);
+  return { prefix: "personal", path: resolvedPath, databasePath: path.resolve(value.databasePath) };
+}
 export { resolveExecutable };
 export function resolveWorkerHostScript(): string { return resolvePackageScript("worker-host.mjs"); }
 export function resolveSandboxShimScript(): string { return resolvePackageScript("worker-sbx-rpc.mjs"); }

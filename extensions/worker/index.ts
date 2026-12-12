@@ -33,7 +33,7 @@ import { readWorkerRuntimeResult } from "./runtime.js";
 import { preferredWorkerModel } from "./settings.js";
 import { CURRENT_WORKER_STORAGE_LAYOUT, createWorkerId, createWorkerRunId, defaultWorkerRoots, provisionWorkerPaths, storedWorkerPaths, workerHostJobRoot, workerPaths, workerPreparedRoot, type WorkerPaths, type WorkerRoots } from "./identity.js";
 import { createWorkerSession, forkWorkerSession, readWorkerSessionHeader, readWorkerSessionRange, readWorkerSessionText, verifyWorkerSession } from "./session.js";
-import { launchWorkerHost, readWorkerHostProcess, readWorkerHostSettlement, type WorkerLaunchRecord } from "./runner.js";
+import { launchWorkerHost, readWorkerHostProcess, readWorkerHostSettlement, resolveExecutable, resolveWorkerBeadsRouteAsync, WORKER_BEADS_ROUTE_TIMEOUT_MS, type ResolveWorkerBeadsRouteOptions, type WorkerBeadsRoute, type WorkerLaunchRecord } from "./runner.js";
 import { renderWorkerRuntimePrompt } from "./prompts.js";
 import { contextInputs, inputMounts, validateAdditionalInputs, type RetainedInput } from "./inputs.js";
 import { inspectInterruptedGitState, inventoryWorkerRepositories, snapshotWorkerRepositories, type RepositorySnapshot } from "./inventory.js";
@@ -91,7 +91,9 @@ export type WorkerExtensionDependencies = {
   runtimeRoot?: string; roots?: WorkerRoots; codeRoot?: string; preparedRoot?: string; targetRoot?: string; bdPath?: string; now?: () => Date; random?: () => string; sbxPath?: string; sandboxRelease?: WorkerSandboxRelease;
   createSandbox?: (sbxPath: string, reference: WorkerSandboxReference) => WorkerSandboxReference | Promise<WorkerSandboxReference>;
   removeSandbox?: (sbxPath: string, reference: WorkerSandboxReference) => void | Promise<void>;
-  launch?: (api: ExtensionAPI, context: ExtensionContext, input: { record: WorkerLaunchRecord; runtime: RunRuntime }) => ManagedAsyncJobHandle;
+  resolveBeadsRoute?: (bdPath: string, cwd: string, options: ResolveWorkerBeadsRouteOptions) => Promise<WorkerBeadsRoute>;
+  beadsRouteTimeoutMs?: number;
+  launch?: (api: ExtensionAPI, context: ExtensionContext, input: { record: WorkerLaunchRecord; runtime: RunRuntime; beadsRoute: WorkerBeadsRoute }) => ManagedAsyncJobHandle;
   waitForHostIdentity?: (runtime: RunRuntime, workerId: string, runId: string) => Promise<void>;
   assertPackageGeneration?: () => void;
   probeHostIdentity?: (identity: ReturnType<typeof readWorkerHostProcess>) => AsyncJobProcessIdentityLiveness;
@@ -127,7 +129,11 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
   const ownerWaitTimeoutMs = overrides.ownerWaitTimeoutMs ?? 12_000;
   const testLaunch = overrides.launch;
   let configuredSbxPath = overrides.sbxPath ?? (testLaunch ? "/test/sbx" : undefined);
+  let configuredBdPath = overrides.bdPath;
   const sbx = () => configuredSbxPath ??= resolveSbxPath();
+  const bd = () => configuredBdPath ??= resolveExecutable("bd");
+  const resolveBeadsRoute = overrides.resolveBeadsRoute ?? (testLaunch ? (async () => ({ prefix: "personal" as const, path: "/test/beads", databasePath: "/test/beads/.beads/embeddeddolt" })) : resolveWorkerBeadsRouteAsync);
+  const beadsRouteTimeoutMs = overrides.beadsRouteTimeoutMs ?? WORKER_BEADS_ROUTE_TIMEOUT_MS;
   const sandboxRelease = overrides.sandboxRelease ?? (testLaunch ? testWorkerSandboxRelease() : undefined);
   const createSandbox = overrides.createSandbox ?? (testLaunch ? ((_sbx, reference) => ({ ...reference, createEvidenceSha256: "f".repeat(64) })) : createWorkerSandboxAsync);
   const removeSandbox = overrides.removeSandbox ?? (testLaunch ? (() => {}) : settleWorkerSandboxAsync);
@@ -177,13 +183,13 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
   };
   registerParentCacheLineageCapture(api, roots.stateRoot, now);
 
-  const launch = (context: ExtensionContext, record: WorkerLaunchRecord, runtime: RunRuntime): ManagedAsyncJobHandle => {
+  const launch = (context: ExtensionContext, record: WorkerLaunchRecord, runtime: RunRuntime, beadsRoute: WorkerBeadsRoute): ManagedAsyncJobHandle => {
     if (testLaunch) {
-      const value = testLaunch(api, context, { record, runtime });
+      const value = testLaunch(api, context, { record, runtime, beadsRoute });
       if (!value || typeof value !== "object" || !("completion" in value)) throw new Error("Injected worker launch did not return a managed handle.");
       return value as ManagedAsyncJobHandle;
     }
-    return launchWorkerHost(api, context, { record, prompt: runtime.prompt, resultFile: runtime.resultFile, runDir: runtime.runDir, processFile: runtime.processFile, processNonce: runtime.processNonce, sandbox: runtime.sandbox, sbxPath: sbx(), hostJobRoot }).handle;
+    return launchWorkerHost(api, context, { record, prompt: runtime.prompt, resultFile: runtime.resultFile, runDir: runtime.runDir, processFile: runtime.processFile, processNonce: runtime.processNonce, bdPath: bd(), beadsRoute, sandbox: runtime.sandbox, sbxPath: sbx(), hostJobRoot }).handle;
   };
 
   api.on("session_start", (_event, context) => {
@@ -647,11 +653,12 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     try { nonce = lifecycleClaimNonce(); }
     catch (error) { requestWorkerFailure(getRegistry(), item.workerId, item.runId, sanitizeError(error), now().toISOString(), runtimeGeneration); return; }
     if (!claimWorkerRun(getRegistry(), item.workerId, item.runId, "launch", nonce, ["queued"], runtimeGeneration)) return;
-    let handle: ManagedAsyncJobHandle | undefined; let handleCancellationAttempted = false; let operationAdmission: string | undefined;
+    let handle: ManagedAsyncJobHandle | undefined; let handleCancellationAttempted = false; let operationAdmission: string | undefined; let sandboxCreationStarted = false;
     try {
       assertCurrentPackageGeneration();
       operationAdmission = beginLifecycleAdmission(item.runtime, item.workerId, item.runId, "launch", nonce);
       persistClaimedRuntime(item.runtime, item.workerId, item.runId, "launch", nonce);
+      const beadsRoute = await resolveLaunchBeadsRoute(item, nonce);
       let worker = getWorker(getRegistry(), item.workerId)!; const run = getWorkerRun(getRegistry(), item.workerId, item.runId)!; const paths = currentWorkerPaths(worker);
       if ((!worker.sessionId || !worker.sessionFile) && worker.role === "work" && item.runtime.pendingWorkSessionId) {
         const pendingSessionId = item.runtime.pendingWorkSessionId;
@@ -665,12 +672,13 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       const sessionStartLine = requiredRunStartLine(run, item.runtime, sessionFile);
       const record: WorkerLaunchRecord = { workerId: worker.workerId, runId: run.runId, jobId: run.jobId!, sessionId, sessionFile, workerRoot: paths.stateDir, workspaceRoot: worker.workspaceRoot, taskIds: run.taskIds, role: worker.role, modelSelection: worker.modelSelection!, ...(worker.runtime?.cacheLineage ? { cacheLineage: worker.runtime.cacheLineage as WorkerCacheLineageRecord } : {}) };
       assertLaunchClaimOpen(item.workerId, item.runId, nonce);
+      sandboxCreationStarted = true;
       item.runtime.sandbox = await launchSideEffect(item.workerId, item.runId, nonce, () => createSandbox(sbx(), item.runtime.sandbox));
       writeReadonlyJson(path.join(item.runtime.runDir, "sandbox-created.json"), { version: 2, workerId: item.workerId, runId: item.runId, creationNonce: item.runtime.sandbox.creationNonce, sandboxName: item.runtime.sandbox.sandboxName, sandboxId: item.runtime.sandbox.observedSandboxId, imageReference: item.runtime.sandbox.imageReference, imageDigest: item.runtime.sandbox.imageDigest, imageArchiveSha256: item.runtime.sandbox.imageArchiveSha256, kitReference: item.runtime.sandbox.kitReference, kitSha256: item.runtime.sandbox.kitSha256, sbxVersion: item.runtime.sandbox.sbxVersion, sbxBuildCommit: item.runtime.sandbox.sbxBuildCommit, createEvidenceSha256: item.runtime.sandbox.createEvidenceSha256, inspectEvidenceSha256: item.runtime.sandbox.inspectEvidenceSha256, sbxVersionEvidenceSha256: item.runtime.sandbox.sbxVersionEvidenceSha256, stagedLockSha256: item.runtime.sandbox.stagedLockSha256, runtimeProvenanceSha256: item.runtime.sandbox.runtimeProvenanceSha256, observedRuntimeSha256: item.runtime.sandbox.observedRuntimeSha256, requestedCpu: item.runtime.sandbox.requestedCpu, requestedMemoryGiB: item.runtime.sandbox.requestedMemoryGiB, observedCpu: item.runtime.sandbox.observedCpu, observedMemoryBytes: item.runtime.sandbox.observedMemoryBytes, reviewOverlay: item.runtime.sandbox.reviewOverlay, observedAt: now().toISOString() });
       assertLaunchClaimOpen(item.workerId, item.runId, nonce);
       persistClaimedRuntime(item.runtime, item.workerId, item.runId, "launch", nonce); assertLaunchClaimOpen(item.workerId, item.runId, nonce);
       assertLaunchClaimOpen(item.workerId, item.runId, nonce);
-      handle = launch(immutableLaunchContext(item.runtime), record, item.runtime);
+      handle = launch(immutableLaunchContext(item.runtime), record, item.runtime, beadsRoute);
       try { assertLaunchClaimOpen(item.workerId, item.runId, nonce); }
       catch (error) { handleCancellationAttempted = true; try { handle.cancel("SIGTERM"); } catch {} await Promise.race([handle.completion, delay(5_000)]); throw error; }
       await launchSideEffect(item.workerId, item.runId, nonce, () => verifyHostIdentity(item.runtime, item.workerId, item.runId));
@@ -685,9 +693,9 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
         await Promise.race([handle.completion, delay(5_000)]);
       }
       const claimed = getWorkerRun(getRegistry(), item.workerId, item.runId);
-      if (claimed?.claimKind !== "launch" || claimed.claimNonce !== nonce) { try { await removeSandbox(sbx(), item.runtime.sandbox); } catch {} return; }
+      if (claimed?.claimKind !== "launch" || claimed.claimNonce !== nonce) { if (sandboxCreationStarted) { try { await removeSandbox(sbx(), item.runtime.sandbox); } catch {} } return; }
       ensureFailedLaunchLogs(claimed, error);
-      await failClaimedRun(item.workerId, item.runId, "launch", nonce, error);
+      await failClaimedRun(item.workerId, item.runId, "launch", nonce, error, { sandboxCreationStarted });
     } finally {
       if (operationAdmission) endLifecycleAdmission(operationAdmission, nonce);
     }
@@ -810,6 +818,29 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     return value;
   }
 
+  async function resolveLaunchBeadsRoute(item: PendingRun, claimNonce: string): Promise<WorkerBeadsRoute> {
+    if (!item.runtime.launchProjectCwd) throw new WorkerContainmentError("Worker launch project cwd was not durably snapshotted.");
+    const controller = new AbortController(); let complete = false; let authorityError: unknown; let rejectAuthority!: (error: unknown) => void;
+    const authorityLost = new Promise<never>((_resolve, reject) => { rejectAuthority = reject; });
+    const watcher = (async () => {
+      while (!complete) {
+        try { assertLaunchClaimOpen(item.workerId, item.runId, claimNonce); }
+        catch (error) { authorityError = error; controller.abort(); rejectAuthority(error); return; }
+        await delay(25);
+      }
+    })();
+    const resolving = Promise.resolve().then(() => resolveBeadsRoute(bd(), item.runtime.launchProjectCwd!, { signal: controller.signal, timeoutMs: beadsRouteTimeoutMs }));
+    try {
+      const route = await Promise.race([resolving, authorityLost]);
+      assertLaunchClaimOpen(item.workerId, item.runId, claimNonce);
+      return route;
+    } catch (error) { throw authorityError ?? error; }
+    finally {
+      complete = true; controller.abort();
+      await Promise.allSettled([resolving, watcher]);
+    }
+  }
+
   async function waitForWorkerHostIdentity(runtime: RunRuntime, workerId: string, runId: string): Promise<void> {
     for (let attempt = 0; attempt < 200; attempt += 1) {
       if (existsSync(runtime.processFile)) {
@@ -902,13 +933,14 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     }
     return false;
   }
-  async function failClaimedRun(workerId: string, runId: string, claimKind: "launch" | "settlement", claimNonce: string, error: unknown): Promise<void> {
+  async function failClaimedRun(workerId: string, runId: string, claimKind: "launch" | "settlement", claimNonce: string, error: unknown, options: { sandboxCreationStarted?: boolean } = {}): Promise<void> {
     const worker = getWorker(getRegistry(), workerId); const run = worker && getWorkerRun(getRegistry(), workerId, runId); if (!worker || !run || run.claimKind !== claimKind || run.claimNonce !== claimNonce) return; const runtime = run.runtime as RunRuntime;
     let operationAdmission: string | undefined; let terminalIntentPersisted = false;
     try {
       const terminalIntent = setClaimedWorkerTerminalIntent(getRegistry(), { workerId, runId, claimKind, claimNonce, terminalIntent: "failure", terminalError: sanitizeError(error), now: now().toISOString() }); terminalIntentPersisted = true;
       operationAdmission = beginLifecycleAdmission(runtime, workerId, runId, claimKind, claimNonce);
-      await containWorkerRun(runtime, workerId, runId, "failed-run cleanup", { signalAttached: true });
+      if (options.sandboxCreationStarted !== false) await containWorkerRun(runtime, workerId, runId, "failed-run cleanup", { signalAttached: true });
+      else if (existsSync(runtime.processFile)) throw new WorkerContainmentError(`Worker ${workerId}/${runId} unexpectedly published a host process before Sandbox creation.`);
       const cancelled = terminalIntent === "cancellation";
       const errors: Array<{ scope: "run" | "repositories" | "artifacts"; message: string }> = cancelled ? [] : [{ scope: "run", message: sanitizeError(error) }];
       const sessionEndLine = bestEffortSessionEndLine(worker.sessionFile, errors, run.sessionStartLine === undefined ? undefined : run.sessionStartLine - 1);
