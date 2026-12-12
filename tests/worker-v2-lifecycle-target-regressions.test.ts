@@ -15,6 +15,7 @@ import type { ManagedAsyncJobHandle, JobMeta } from "../extensions/async-shell/i
 import { prepareWorkerMerges } from "../extensions/worker/merge.js";
 import { asyncJobProcessStartToken } from "../extensions/_shared/async-job.js";
 import { workerHostJobIdentity } from "../extensions/_shared/worker-host-job.js";
+import { WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS } from "../extensions/worker/runner.js";
 import { extensionToolContext } from "./fixtures/extension-tool-context.js";
 
 const model = (provider: string, id: string) => ({ id, name: id, provider, api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 }) as Model<Api>;
@@ -22,7 +23,7 @@ const model = (provider: string, id: string) => ({ id, name: id, provider, api: 
 type Launch = { record: any; runtime: any; resolve(job: JobMeta): void; handle: ManagedAsyncJobHandle; job(status: JobMeta["status"], exitCode?: number): JobMeta };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function fixture(options: { tui?: boolean; staleWarningContext?: boolean; sendMessageThrows?: boolean; launchThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferRemove?: boolean; sandboxThrows?: boolean; deferSandbox?: boolean; deferBeadsRoute?: boolean; beadsRouteFailure?: "invalid" | "error" | "timeout"; staleOnReload?: boolean; launchReadsContext?: boolean; revokeClaimDuringLaunchOnce?: boolean; sandboxOutage?: boolean; ownerWaitTimeoutMs?: number; ownerProbeIntervalMs?: number; readProcessStartToken?: (pid: number) => string | undefined; probeHostIdentity?: () => "alive" | "dead" | "unknown"; beforeCreateRunBatch?: () => void | Promise<void>; signalHostIdentity?: (_identity: any, signal: NodeJS.Signals) => boolean; models?: Model<Api>[]; authenticatedProviders?: string[] } = {}) {
+async function fixture(options: { tui?: boolean; staleWarningContext?: boolean; sendMessageThrows?: boolean; launchThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferRemove?: boolean; sandboxThrows?: boolean; deferSandbox?: boolean; deferBeadsRoute?: boolean; virtualBeadsRouteDurationMs?: number; beadsRouteFailure?: "invalid" | "error" | "timeout"; staleOnReload?: boolean; launchReadsContext?: boolean; revokeClaimDuringLaunchOnce?: boolean; sandboxOutage?: boolean; ownerWaitTimeoutMs?: number; ownerProbeIntervalMs?: number; readProcessStartToken?: (pid: number) => string | undefined; probeHostIdentity?: () => "alive" | "dead" | "unknown"; beforeCreateRunBatch?: () => void | Promise<void>; signalHostIdentity?: (_identity: any, signal: NodeJS.Signals) => boolean; models?: Model<Api>[]; authenticatedProviders?: string[] } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "pi-worker-v2-lifecycle-"));
   const runtimeRoot = path.join(root, "runtime"); const workersRoot = path.join(runtimeRoot, "workers"); mkdirSync(workersRoot, { recursive: true });
   const bdPath = path.join(root, "bd"); writeFileSync(bdPath, `#!/usr/bin/env node
@@ -31,7 +32,7 @@ const a=process.argv.slice(2);if(a[0]==='where')console.log(JSON.stringify({pref
   const session = SessionManager.create(root, path.join(root, "parent-session"), { id: `parent-${Date.now()}` }); writeFileSync(session.getSessionFile()!, `${JSON.stringify(session.getHeader())}\n`, { mode: 0o600 });
   const messages: any[] = []; const messageAttempts: any[] = []; const notifications: string[] = []; const launches: Launch[] = []; const created: string[] = []; const removed: string[] = [];
   const liveSandboxes = new Set<string>(); const lifecycleEvents: string[] = [];
-  let sandboxGate: Promise<void> | undefined; let releaseSandbox = () => {}; let routeGate: Promise<void> | undefined; let releaseBeadsRoute = () => {}; let removeGate: Promise<void> | undefined; let releaseRemove = () => {}; let removeFailures = 0; let counter = 0; let sandboxOutage = options.sandboxOutage ?? false; let revokeOnLaunch = options.revokeClaimDuringLaunchOnce ?? false; let cancelledHandles = 0; let beadsRouteCalls = 0; let beadsRouteAborts = 0;
+  let sandboxGate: Promise<void> | undefined; let releaseSandbox = () => {}; let routeGate: Promise<void> | undefined; let releaseBeadsRoute = () => {}; let removeGate: Promise<void> | undefined; let releaseRemove = () => {}; let removeFailures = 0; let counter = 0; let sandboxOutage = options.sandboxOutage ?? false; let revokeOnLaunch = options.revokeClaimDuringLaunchOnce ?? false; let cancelledHandles = 0; let beadsRouteCalls = 0; let beadsRouteAborts = 0; const beadsRouteTimeouts: number[] = [];
   const blockSandbox = () => { let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; }); sandboxGate = gate; releaseSandbox = () => { release(); if (sandboxGate === gate) sandboxGate = undefined; }; return releaseSandbox; };
   const blockBeadsRoute = () => { let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; }); routeGate = gate; releaseBeadsRoute = () => { release(); if (routeGate === gate) routeGate = undefined; }; return releaseBeadsRoute; };
   if (options.deferSandbox) blockSandbox();
@@ -44,14 +45,15 @@ const a=process.argv.slice(2);if(a[0]==='where')console.log(JSON.stringify({pref
     waitForHostIdentity: async () => {}, ...(options.probeHostIdentity ? { probeHostIdentity: options.probeHostIdentity } : {}), ...(options.signalHostIdentity ? { signalHostIdentity: options.signalHostIdentity } : {}),
     hostTerminationGraceAttempts: 2, hostForcedTerminationAttempts: 2, hostProbeDelayMs: 1, ownerWaitTimeoutMs: options.ownerWaitTimeoutMs ?? 12_000, ownerProbeIntervalMs: options.ownerProbeIntervalMs ?? 20,
     ...(options.readProcessStartToken ? { readProcessStartToken: options.readProcessStartToken } : {}), ...(options.beforeCreateRunBatch ? { beforeCreateRunBatch: options.beforeCreateRunBatch } : {}),
-    resolveBeadsRoute: async (_bdPath: string, _cwd: string, routeOptions: { signal?: AbortSignal }) => {
-      beadsRouteCalls += 1; lifecycleEvents.push("beads-route:start");
+    resolveBeadsRoute: async (_bdPath: string, _cwd: string, routeOptions: { signal?: AbortSignal; timeoutMs?: number }) => {
+      beadsRouteCalls += 1; beadsRouteTimeouts.push(routeOptions.timeoutMs ?? 0); lifecycleEvents.push("beads-route:start");
       const gate = routeGate;
       if (gate) await new Promise<void>((resolve, reject) => {
         const abort = () => { beadsRouteAborts += 1; lifecycleEvents.push("beads-route:abort"); reject(new Error("injected Beads route abort")); };
         routeOptions.signal?.addEventListener("abort", abort, { once: true });
         gate.then(() => { routeOptions.signal?.removeEventListener("abort", abort); resolve(); });
       });
+      if ((options.virtualBeadsRouteDurationMs ?? 0) > (routeOptions.timeoutMs ?? 0)) throw new Error(`Worker Beads route resolution timed out before synthetic ${options.virtualBeadsRouteDurationMs}ms completion.`);
       if (options.beadsRouteFailure === "error") throw new Error("injected Beads route error");
       if (options.beadsRouteFailure === "timeout") throw new Error("Worker Beads route resolution timed out after 10ms.");
       if (options.beadsRouteFailure === "invalid") throw new Error("Managed workers require the central personal Beads route.");
@@ -86,7 +88,7 @@ const a=process.argv.slice(2);if(a[0]==='where')console.log(JSON.stringify({pref
   let current = await createInstance(); const first = current;
   const reload = async () => { await current.event("session_shutdown"); current.invalidate(); current = await createInstance(); return current; };
   const registry = () => openWorkerRegistry(runtimeRoot);
-  return { root, runtimeRoot, workersRoot, session, messages, messageAttempts, notifications, launches, get releaseSandbox() { return releaseSandbox; }, get releaseBeadsRoute() { return releaseBeadsRoute; }, releaseRemove, blockSandbox, blockBeadsRoute, created, removed, liveSandboxes, lifecycleEvents, context: baseContext, get cancelledHandles() { return cancelledHandles; }, get beadsRouteCalls() { return beadsRouteCalls; }, get beadsRouteAborts() { return beadsRouteAborts; }, setSandboxOutage(value: boolean) { sandboxOutage = value; },
+  return { root, runtimeRoot, workersRoot, session, messages, messageAttempts, notifications, launches, get releaseSandbox() { return releaseSandbox; }, get releaseBeadsRoute() { return releaseBeadsRoute; }, releaseRemove, blockSandbox, blockBeadsRoute, created, removed, liveSandboxes, lifecycleEvents, beadsRouteTimeouts, context: baseContext, get cancelledHandles() { return cancelledHandles; }, get beadsRouteCalls() { return beadsRouteCalls; }, get beadsRouteAborts() { return beadsRouteAborts; }, setSandboxOutage(value: boolean) { sandboxOutage = value; },
     tools: first.tools, handlers: first.handlers, commands: first.commands, renderers: first.renderers, call: first.call, event: first.event, registry, reload, createInstance, invalidateCurrentContext: () => current.invalidate(),
     async close() { releaseBeadsRoute(); releaseSandbox(); releaseRemove(); for (const instance of instances) { try { await instance.event("session_shutdown"); } catch {} } rmSync(root, { recursive: true, force: true }); }
   };
@@ -161,14 +163,14 @@ test("worker_run returns complete provider-visible identities and defers Sandbox
 });
 
 
-test("Beads route resolution completes before any Sandbox provisioning and is reused by host launch", async () => {
-  const f = await fixture({ deferBeadsRoute: true }); try {
+test("a synthetic valid Beads lookup beyond 10 seconds uses the launch-only budget before Sandbox provisioning", async () => {
+  const f = await fixture({ deferBeadsRoute: true, virtualBeadsRouteDurationMs: 10_001 }); try {
     const started = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "route ordering" }] }));
     f.handlers.get("turn_end")![0]!({}, f.context);
     await waitFor(() => f.beadsRouteCalls === 1);
     assert.equal(f.created.length, 0); assert.equal(f.launches.length, 0); assert.deepEqual(f.lifecycleEvents, ["beads-route:start"]);
     f.releaseBeadsRoute(); await waitFor(() => f.launches.length === 1);
-    const events = f.lifecycleEvents; assert.ok(events.indexOf("beads-route:resolved") < events.indexOf(`${started.runId}:create`)); assert.ok(events.indexOf(`${started.runId}:create`) < events.indexOf(`${started.runId}:launch`)); assert.equal(f.beadsRouteCalls, 1, "host launch must reuse the exact pre-Sandbox route");
+    const events = f.lifecycleEvents; assert.ok(events.indexOf("beads-route:resolved") < events.indexOf(`${started.runId}:create`)); assert.ok(events.indexOf(`${started.runId}:create`) < events.indexOf(`${started.runId}:launch`)); assert.equal(f.beadsRouteCalls, 1, "host launch must reuse the exact pre-Sandbox route"); assert.deepEqual(f.beadsRouteTimeouts, [WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS]); assert.ok(WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS > 10_001);
     await f.call("worker_control", { action: "cancel", workerId: started.workerId });
   } finally { f.releaseBeadsRoute(); await f.close(); }
 });
@@ -189,9 +191,9 @@ test("cancellation aborts deferred Beads route resolution and never provisions a
   const f = await fixture({ deferBeadsRoute: true }); try {
     const started = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "cancel route" }] }));
     f.handlers.get("turn_end")![0]!({}, f.context); await waitFor(() => f.beadsRouteCalls === 1);
-    const result = await f.call("worker_control", { action: "cancel", workerId: started.workerId });
+    const cancelledAt = Date.now(); const result = await f.call("worker_control", { action: "cancel", workerId: started.workerId });
     const db = f.registry(); const run = getWorkerRun(db, started.workerId, started.runId)!; db.close();
-    assert.equal((result.details as any).cancellation, "cancelled"); assert.equal(run.status, "settled"); assert.equal(run.outcome, "cancelled"); assert.equal(f.beadsRouteAborts, 1); assert.equal(f.created.length, 0); assert.equal(f.removed.length, 0); assert.equal(f.launches.length, 0);
+    assert.equal((result.details as any).cancellation, "cancelled"); assert.equal(run.status, "settled"); assert.equal(run.outcome, "cancelled"); assert.equal(f.beadsRouteAborts, 1); assert.deepEqual(f.beadsRouteTimeouts, [WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS]); assert.ok(Date.now() - cancelledAt < 2_000, "launch cancellation must not wait for its 180-second route budget"); assert.equal(f.created.length, 0); assert.equal(f.removed.length, 0); assert.equal(f.launches.length, 0);
   } finally { f.releaseBeadsRoute(); await f.close(); }
 });
 

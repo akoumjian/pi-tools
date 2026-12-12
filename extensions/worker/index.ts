@@ -33,7 +33,7 @@ import { readWorkerRuntimeResult } from "./runtime.js";
 import { preferredWorkerModel } from "./settings.js";
 import { CURRENT_WORKER_STORAGE_LAYOUT, createWorkerId, createWorkerRunId, defaultWorkerRoots, provisionWorkerPaths, storedWorkerPaths, workerHostJobRoot, workerPaths, workerPreparedRoot, type WorkerPaths, type WorkerRoots } from "./identity.js";
 import { createWorkerSession, forkWorkerSession, readWorkerSessionHeader, readWorkerSessionRange, readWorkerSessionText, verifyWorkerSession } from "./session.js";
-import { launchWorkerHost, readWorkerHostProcess, readWorkerHostSettlement, resolveExecutable, resolveWorkerBeadsRouteAsync, WORKER_BEADS_ROUTE_TIMEOUT_MS, type ResolveWorkerBeadsRouteOptions, type WorkerBeadsRoute, type WorkerLaunchRecord } from "./runner.js";
+import { launchWorkerHost, readWorkerHostProcess, readWorkerHostSettlement, resolveExecutable, resolveWorkerBeadsRouteAsync, WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS, type ResolveWorkerBeadsRouteOptions, type WorkerBeadsRoute, type WorkerLaunchRecord } from "./runner.js";
 import { renderWorkerRuntimePrompt } from "./prompts.js";
 import { contextInputs, inputMounts, validateAdditionalInputs, type RetainedInput } from "./inputs.js";
 import { inspectInterruptedGitState, inventoryWorkerRepositories, snapshotWorkerRepositories, type RepositorySnapshot } from "./inventory.js";
@@ -133,7 +133,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
   const sbx = () => configuredSbxPath ??= resolveSbxPath();
   const bd = () => configuredBdPath ??= resolveExecutable("bd");
   const resolveBeadsRoute = overrides.resolveBeadsRoute ?? (testLaunch ? (async () => ({ prefix: "personal" as const, path: "/test/beads", databasePath: "/test/beads/.beads/embeddeddolt" })) : resolveWorkerBeadsRouteAsync);
-  const beadsRouteTimeoutMs = overrides.beadsRouteTimeoutMs ?? WORKER_BEADS_ROUTE_TIMEOUT_MS;
+  const beadsRouteTimeoutMs = overrides.beadsRouteTimeoutMs ?? WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS;
   const sandboxRelease = overrides.sandboxRelease ?? (testLaunch ? testWorkerSandboxRelease() : undefined);
   const createSandbox = overrides.createSandbox ?? (testLaunch ? ((_sbx, reference) => ({ ...reference, createEvidenceSha256: "f".repeat(64) })) : createWorkerSandboxAsync);
   const removeSandbox = overrides.removeSandbox ?? (testLaunch ? (() => {}) : settleWorkerSandboxAsync);
@@ -826,7 +826,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       while (!complete) {
         try { assertLaunchClaimOpen(item.workerId, item.runId, claimNonce); }
         catch (error) { authorityError = error; controller.abort(); rejectAuthority(error); return; }
-        await delay(25);
+        await delay(100);
       }
     })();
     const resolving = Promise.resolve().then(() => resolveBeadsRoute(bd(), item.runtime.launchProjectCwd!, { signal: controller.signal, timeoutMs: beadsRouteTimeoutMs }));

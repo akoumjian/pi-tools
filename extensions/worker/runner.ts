@@ -34,7 +34,7 @@ export type LaunchWorkerHostInput = {
 };
 export type ResolveWorkerBeadsRouteOptions = { signal?: AbortSignal; timeoutMs?: number; killGraceMs?: number };
 const MAX_BEADS_ROUTE_OUTPUT_BYTES = 64 * 1024;
-export const WORKER_BEADS_ROUTE_TIMEOUT_MS = 10_000;
+export const WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS = 180_000;
 const WORKER_BEADS_ROUTE_KILL_GRACE_MS = 1_000;
 
 export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, input: LaunchWorkerHostInput): { handle: ManagedAsyncJobHandle; config: WorkerHostConfig; configFile: string } {
@@ -95,53 +95,108 @@ export function buildWorkerRpcArgs(config: WorkerHostConfig): string[] {
     ...config.sandbox.extensionPaths.flatMap((extensionPath) => ["-e", extensionPath])];
 }
 export async function resolveWorkerBeadsRouteAsync(bdPath: string, cwd: string, options: ResolveWorkerBeadsRouteOptions = {}): Promise<WorkerBeadsRoute> {
-  const timeoutMs = options.timeoutMs ?? WORKER_BEADS_ROUTE_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS;
   const killGraceMs = options.killGraceMs ?? WORKER_BEADS_ROUTE_KILL_GRACE_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(killGraceMs) || killGraceMs <= 0) throw new Error("Worker Beads route bounds must be positive safe integers.");
   if (options.signal?.aborted) throw new Error("Worker Beads route resolution was cancelled before it started.");
   const output = await new Promise<string>((resolve, reject) => {
     const grouped = process.platform !== "win32";
     const child = spawn(bdPath, ["where", "--json"], { cwd, env: process.env, stdio: ["ignore", "pipe", "pipe"], detached: grouped });
-    let stdout = Buffer.alloc(0); let stderrBytes = 0; let stopping: Error | undefined; let settled = false;
-    let deadline: NodeJS.Timeout | undefined; let escalation: NodeJS.Timeout | undefined;
-    const signalChild = (signal: NodeJS.Signals): void => {
-      if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-      try { if (grouped) process.kill(-child.pid, signal); else child.kill(signal); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+    const childPid = child.pid;
+    let stdout = Buffer.alloc(0); let stderrBytes = 0; let stopping: Error | undefined; let cleanupUnconfirmed: Error | undefined; let settled = false; let directChildExited = false; let stdioClosed = false;
+    let groupSignalAllowed = grouped && childPid !== undefined;
+    let deadline: NodeJS.Timeout | undefined; let escalation: NodeJS.Timeout | undefined; let hardCleanup: NodeJS.Timeout | undefined; let directReapDeadline: NodeJS.Timeout | undefined;
+
+    const signalOwnedProcess = (signal: NodeJS.Signals): boolean => {
+      if (childPid === undefined) return false;
+      try {
+        if (grouped) {
+          if (!groupSignalAllowed) return false;
+          process.kill(-childPid, signal);
+          return true;
+        }
+        if (directChildExited || child.exitCode !== null || child.signalCode !== null) return false;
+        return child.kill(signal);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        if (grouped) groupSignalAllowed = false;
+        return false;
+      }
     };
-    const stop = (error: Error): void => {
-      if (stopping) return;
-      stopping = error;
-      try { signalChild("SIGTERM"); } catch {}
-      escalation = setTimeout(() => { try { signalChild("SIGKILL"); } catch {} }, killGraceMs);
+    const ownedGroupStillExists = (): boolean => {
+      if (!grouped || childPid === undefined || !groupSignalAllowed) return false;
+      try { process.kill(-childPid, 0); return true; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") { groupSignalAllowed = false; return false; }
+        return true;
+      }
     };
-    const onAbort = (): void => stop(new Error("Worker Beads route resolution was cancelled."));
+    const cleanupError = (directReapUnconfirmed = false): Error => new Error(`${stopping?.message ?? "Worker Beads route resolution stopped."} Process-group cleanup could not be confirmed before its bounded deadline.${directReapUnconfirmed ? " Direct child reaping also remained unconfirmed." : ""}`);
     const finish = (error?: Error): void => {
       if (settled) return;
       settled = true;
       if (deadline) clearTimeout(deadline);
       if (escalation) clearTimeout(escalation);
+      if (hardCleanup) clearTimeout(hardCleanup);
+      if (directReapDeadline) clearTimeout(directReapDeadline);
       options.signal?.removeEventListener("abort", onAbort);
+      child.stdout.off("data", onStdoutData); child.stderr.off("data", onStderrData);
+      child.off("error", onChildError); child.off("exit", onChildExit); child.off("close", onChildClose);
       if (error) reject(error); else resolve(stdout.toString("utf8"));
     };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
-    if (options.signal?.aborted) onAbort();
-    deadline = setTimeout(() => stop(new Error(`Worker Beads route resolution timed out after ${timeoutMs}ms.`)), timeoutMs);
-    child.stdout.on("data", (chunk: Buffer) => {
+    const hardSettle = (): void => {
+      if (settled || !stopping) return;
+      const directExited = directChildExited || child.exitCode !== null || child.signalCode !== null;
+      if (directExited && stdioClosed && !ownedGroupStillExists()) return finish(stopping);
+      cleanupUnconfirmed = cleanupError();
+      child.stdout.destroy(); child.stderr.destroy();
+      if (directExited) return finish(cleanupUnconfirmed);
+      try { child.kill("SIGKILL"); } catch {}
+      directReapDeadline = setTimeout(() => finish(cleanupError(true)), killGraceMs);
+    };
+    const stop = (error: Error): void => {
+      if (stopping || settled) return;
+      stopping = error;
+      try { signalOwnedProcess("SIGTERM"); } catch {}
+      escalation = setTimeout(() => {
+        if (settled) return;
+        try { signalOwnedProcess("SIGKILL"); } catch {}
+        hardCleanup = setTimeout(hardSettle, killGraceMs);
+      }, killGraceMs);
+    };
+    const onAbort = (): void => stop(new Error("Worker Beads route resolution was cancelled."));
+    const onStdoutData = (chunk: Buffer): void => {
       if (stopping) return;
       stdout = Buffer.concat([stdout, chunk]);
       if (stdout.length > MAX_BEADS_ROUTE_OUTPUT_BYTES) stop(new Error("Worker Beads route output exceeded its bounded limit."));
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
+    };
+    const onStderrData = (chunk: Buffer): void => {
       if (stopping) return;
       stderrBytes += chunk.length;
       if (stderrBytes > MAX_BEADS_ROUTE_OUTPUT_BYTES) stop(new Error("Worker Beads route diagnostics exceeded their bounded limit."));
-    });
-    child.once("error", (error) => finish(stopping ?? new Error(`Worker Beads route process failed: ${error.message}`)));
-    child.once("close", (code, signal) => {
-      if (stopping) return finish(stopping);
-      if (code !== 0) return finish(new Error(`Worker Beads route process exited unsuccessfully (${code ?? signal ?? "unknown"}).`));
-      finish();
-    });
+    };
+    const onChildError = (error: Error): void => {
+      const processError = new Error(`Worker Beads route process failed: ${error.message}`);
+      if (childPid !== undefined) { if (!stopping) stop(processError); return; }
+      finish(stopping ?? processError);
+    };
+    const onChildExit = (): void => {
+      directChildExited = true;
+      if (cleanupUnconfirmed) finish(cleanupUnconfirmed);
+    };
+    const onChildClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+      stdioClosed = true;
+      if (stopping) { if (!ownedGroupStillExists()) finish(cleanupUnconfirmed ?? stopping); return; }
+      const exitError = code === 0 ? undefined : new Error(`Worker Beads route process exited unsuccessfully (${code ?? signal ?? "unknown"}).`);
+      if (ownedGroupStillExists()) return stop(exitError ?? new Error("Worker Beads route process exited while descendants remained in its process group."));
+      finish(exitError);
+    };
+
+    child.stdout.on("data", onStdoutData); child.stderr.on("data", onStderrData);
+    child.once("error", onChildError); child.once("exit", onChildExit); child.once("close", onChildClose);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
+    if (!stopping) deadline = setTimeout(() => stop(new Error(`Worker Beads route resolution timed out after ${timeoutMs}ms.`)), timeoutMs);
   });
   let value: { prefix?: unknown; path?: unknown; database_path?: unknown };
   try { value = JSON.parse(output) as typeof value; }

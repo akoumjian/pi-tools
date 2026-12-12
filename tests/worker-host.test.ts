@@ -31,6 +31,7 @@ const release: WorkerSandboxRelease = { schemaVersion: 2, protocolVersion: 1, re
 async function temp(run: (root: string) => Promise<void>) { const root = await mkdtemp(path.join(tmpdir(), "pi-worker-sbx-")); try { await run(root); } finally { await rm(root, { recursive: true, force: true }); } }
 async function withBeadsDir<T>(directory: string, run: () => Promise<T>): Promise<T> { const before = process.env.BEADS_DIR; process.env.BEADS_DIR = directory; try { return await run(); } finally { if (before === undefined) delete process.env.BEADS_DIR; else process.env.BEADS_DIR = before; } }
 function processExists(pid: number): boolean { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; } }
+async function waitForProcessesGone(pids: number[], timeoutMs = 1_000): Promise<void> { const deadline = Date.now() + timeoutMs; while (pids.some(processExists) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); }
 async function releaseWithExactKit(root: string): Promise<WorkerSandboxRelease> { const directory=path.join(root,"kit"),spec=`name: pi-worker\nservices:\n  image: ${release.image.reference}\n`;await mkdir(directory);await writeFile(path.join(directory,"spec.yaml"),spec);const hash=createHash("sha256").update("spec.yaml").update("\0").update(spec).update("\0").digest("hex");const archive=path.join(root,"image.tar");await writeFile(archive,"local image");await chmod(archive,0o400);return{...release,image:{...release.image,archive:{reference:archive,sha256:createHash("sha256").update("local image").digest("hex")}},kit:{reference:await realpath(directory),sha256:hash}}; }
 async function withPlatform(value: NodeJS.Platform, run: () => Promise<void>): Promise<void> { const descriptor = Object.getOwnPropertyDescriptor(process, "platform"); if (!descriptor) throw new Error("process.platform descriptor is unavailable"); Object.defineProperty(process, "platform", { ...descriptor, value }); try { await run(); } finally { Object.defineProperty(process, "platform", descriptor); } }
 
@@ -42,20 +43,52 @@ test("bounded asynchronous Beads route resolution validates exact central identi
   await writeFile(fake, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ prefix: "personal", path: path.join(root, "other"), database_path: database })}'`); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root)), /ambient BEADS_DIR/);
 }));
 
-test("Beads route timeout terminates its exact process group before rejecting", async () => temp(async (root) => {
+test("Beads route timeout still terminates descendants after the group leader exits first", async () => temp(async (root) => {
   const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
-  await writeFile(fake, `#!/bin/sh\ntrap '' TERM\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwait\n`); await chmod(fake, 0o755);
-  await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 40, killGraceMs: 30 })), /timed out after 40ms/);
-  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); assert.equal(pids.every((pid) => !processExists(pid)), true, "timed-out route process group must be reaped before rejection");
+  const route = JSON.stringify({ prefix: "personal", path: beads, database_path: path.join(beads, ".beads", "embeddeddolt") });
+  await writeFile(fake, `#!/bin/sh\nsleep 5 &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nprintf '%s\\n' '${route}'\nexit 0\n`); await chmod(fake, 0o755);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 60, killGraceMs: 30 })), /timed out after 60ms/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
+  assert.equal(pids.every((pid) => !processExists(pid)), true, "leader-exit-first process group must be gone before rejection"); assert.ok(Date.now() - startedAt < 1_000, "leader-exit-first cleanup must remain bounded");
 }));
 
-test("Beads route cancellation terminates its exact process group before rejecting", async () => temp(async (root) => {
+test("Beads route timeout escalates after TERM exits the leader but a same-group child resists", async () => temp(async (root) => {
   const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
-  await writeFile(fake, `#!/bin/sh\ntrap '' TERM\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwait\n`); await chmod(fake, 0o755);
+  await writeFile(fake, `#!/bin/sh\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 60, killGraceMs: 30 })), /timed out after 60ms/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
+  assert.equal(pids.every((pid) => !processExists(pid)), true, "TERM-resistant same-group child must be SIGKILLed before rejection"); assert.ok(Date.now() - startedAt < 1_000, "TERM escalation must remain bounded");
+}));
+
+test("Beads route timeout does not leave a resistant same-group child after it closes inherited pipes", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\n( trap '' TERM; exec >/dev/null 2>&1; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 60, killGraceMs: 30 })), /timed out after 60ms/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
+  assert.equal(pids.every((pid) => !processExists(pid)), true, "closed-pipe descendant must not escape process-group cleanup"); assert.ok(Date.now() - startedAt < 1_000);
+}));
+
+test("Beads route cancellation is bounded when TERM exits the leader before its resistant child", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
   const controller = new AbortController(); const resolving = withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { signal: controller.signal, timeoutMs: 5_000, killGraceMs: 30 }));
   for (let attempt = 0; attempt < 100 && !existsSync(pidFile); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.equal(existsSync(pidFile), true); controller.abort(); await assert.rejects(resolving, /cancelled/);
-  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); assert.equal(pids.every((pid) => !processExists(pid)), true, "cancelled route process group must be reaped before rejection");
+  assert.equal(existsSync(pidFile), true); const abortedAt = Date.now(); controller.abort(); await assert.rejects(resolving, /cancelled/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
+  assert.equal(pids.every((pid) => !processExists(pid)), true, "cancelled route process group must be gone before rejection"); assert.ok(Date.now() - abortedAt < 1_000, "abort cleanup must remain bounded");
+}));
+
+test("Beads route hard settlement closes leaked pipes without signalling an escaped group", { skip: process.platform !== "linux" }, async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"), escapedPidFile = path.join(root, "escaped-pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\nsetsid sh -c 'trap "" TERM; printf "%s" "$$" > "$1"; sleep 5' sh ${JSON.stringify(escapedPidFile)} &\nescaped=$!\nprintf '%s %s' "$$" "$escaped" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
+  let escapedPid = 0;
+  try {
+    const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 60, killGraceMs: 30 })), /cleanup could not be confirmed/);
+    const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); escapedPid = Number((await readFile(escapedPidFile, "utf8")).trim()); await waitForProcessesGone([pids[0]!]);
+    assert.equal(processExists(pids[0]!), false, "direct route child must be reaped before hard settlement"); assert.ok(Date.now() - startedAt < 1_000, "leaked output pipes must not defeat the cleanup deadline");
+  } finally {
+    if (escapedPid > 0) { try { process.kill(-escapedPid, "SIGKILL"); } catch {} try { process.kill(escapedPid, "SIGKILL"); } catch {} await waitForProcessesGone([escapedPid]); assert.equal(processExists(escapedPid), false, "escaped fixture leader must be cleaned by the test"); }
+  }
 }));
 
 test("Sandbox planning freezes exact runtime provenance and deterministic mounts", async () => temp(async (root) => {
