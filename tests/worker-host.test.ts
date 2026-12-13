@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { resolveWorkerSandboxPlatform } from "../extensions/_shared/worker-platform.js";
-import { buildWorkerRpcArgs, type WorkerHostConfig } from "../extensions/worker/runner.js";
+import { buildWorkerRpcArgs, resolveWorkerBeadsRouteAsync, type WorkerHostConfig } from "../extensions/worker/runner.js";
 import { assertWorkerSandboxReference, createWorkerSandboxAsync, MAX_WORKER_SANDBOX_RESOURCES, planWorkerSandbox, resolveWorkerSandboxResources, settleWorkerSandboxAsync, WORKER_SANDBOX_CPU_LIMIT, WORKER_SANDBOX_MEMORY_LIMIT, type WorkerSandboxRelease } from "../extensions/worker/sandbox.js";
 import { createReviewWorkspaceOverlayAsync, planReviewWorkspaceOverlay } from "../extensions/worker/review-workspace.js";
 
@@ -29,8 +29,105 @@ const runtimeJson = JSON.stringify({ protocolVersion: 1, stagedLockSha256: "e".r
 const release: WorkerSandboxRelease = { schemaVersion: 2, protocolVersion: 1, releaseOrdinal: 1, status: "approved", kit: { reference: "/immutable/pi-kit", sha256: "a".repeat(64) }, image: { reference: `pi-managed-worker:sha256-${"b".repeat(64)}`, digest: "b".repeat(64), archive: { reference: "/immutable/worker.tar", sha256: "f".repeat(64) } }, sandbox: { version: "v0.49.1", buildCommit: "c5b19951af121b439800029695f88bf1139a0b0b" }, revisions, guest: { stagedLockSha256: "e".repeat(64), piCli: "/usr/local/bin/pi", rpcLauncher: "/opt/pi-worker/launch.mjs", codingAgentDir: "/run/pi-worker/agent", resourceManifestSha256: "c".repeat(64), runtimeProvenanceSha256: createHash("sha256").update(runtimeJson).digest("hex"), extensionPaths, searxngUrl: "http://host.docker.internal:18888" } };
 
 async function temp(run: (root: string) => Promise<void>) { const root = await mkdtemp(path.join(tmpdir(), "pi-worker-sbx-")); try { await run(root); } finally { await rm(root, { recursive: true, force: true }); } }
+async function withBeadsDir<T>(directory: string, run: () => Promise<T>): Promise<T> { const before = process.env.BEADS_DIR; process.env.BEADS_DIR = directory; try { return await run(); } finally { if (before === undefined) delete process.env.BEADS_DIR; else process.env.BEADS_DIR = before; } }
+function processExists(pid: number): boolean { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; } }
+async function waitForProcessesGone(pids: number[], timeoutMs = 1_000): Promise<void> { const deadline = Date.now() + timeoutMs; while (pids.some(processExists) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10)); }
 async function releaseWithExactKit(root: string): Promise<WorkerSandboxRelease> { const directory=path.join(root,"kit"),spec=`name: pi-worker\nservices:\n  image: ${release.image.reference}\n`;await mkdir(directory);await writeFile(path.join(directory,"spec.yaml"),spec);const hash=createHash("sha256").update("spec.yaml").update("\0").update(spec).update("\0").digest("hex");const archive=path.join(root,"image.tar");await writeFile(archive,"local image");await chmod(archive,0o400);return{...release,image:{...release.image,archive:{reference:archive,sha256:createHash("sha256").update("local image").digest("hex")}},kit:{reference:await realpath(directory),sha256:hash}}; }
-async function withPlatform(value: NodeJS.Platform, run: () => Promise<void>): Promise<void> { const descriptor = Object.getOwnPropertyDescriptor(process, "platform"); if (!descriptor) throw new Error("process.platform descriptor is unavailable"); Object.defineProperty(process, "platform", { ...descriptor, value }); try { await run(); } finally { Object.defineProperty(process, "platform", descriptor); } }
+async function withPlatform<T>(value: NodeJS.Platform, run: () => Promise<T>): Promise<T> { const descriptor = Object.getOwnPropertyDescriptor(process, "platform"); if (!descriptor) throw new Error("process.platform descriptor is unavailable"); Object.defineProperty(process, "platform", { ...descriptor, value }); try { return await run(); } finally { Object.defineProperty(process, "platform", descriptor); } }
+
+test("bounded asynchronous Beads route resolution validates exact central identity", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), database = path.join(beads, ".beads", "embeddeddolt"), fake = path.join(root, "bd"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ prefix: "personal", path: "__BEADS__", database_path: "__DATABASE__" })}' | sed 's#__BEADS__#${beads}#;s#__DATABASE__#${database}#'\n`); await chmod(fake, 0o755);
+  await withBeadsDir(beads, async () => assert.deepEqual(await resolveWorkerBeadsRouteAsync(fake, root), { prefix: "personal", path: beads, databasePath: database }));
+  await writeFile(fake, "#!/bin/sh\nprintf '%s\\n' '{}'"); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root)), /central personal Beads route/);
+  await writeFile(fake, `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ prefix: "personal", path: path.join(root, "other"), database_path: database })}'`); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root)), /ambient BEADS_DIR/);
+}));
+
+test("Beads route suppresses only its exact child event flusher in supervised and direct paths", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"); await mkdir(beads);
+  const route = JSON.stringify({ prefix: "personal", path: beads, database_path: path.join(beads, ".beads", "embeddeddolt") });
+  const before = process.env.BD_DISABLE_EVENT_FLUSH; process.env.BD_DISABLE_EVENT_FLUSH = "parent-sentinel"; const helperPidFiles: string[] = [];
+  const run = async (name: string, direct: boolean): Promise<void> => {
+    const fake = path.join(root, `bd-${name}`), observedFile = path.join(root, `observed-${name}`), helperPidFile = path.join(root, `helper-${name}`); helperPidFiles.push(helperPidFile);
+    await writeFile(fake, `#!/bin/sh\nprintf '%s' "$BD_DISABLE_EVENT_FLUSH" > ${JSON.stringify(observedFile)}\nif [ "$BD_DISABLE_EVENT_FLUSH" != 1 ]; then\n  ( trap '' TERM; exec >/dev/null 2>&1; sleep 5 ) &\n  printf '%s' "$!" > ${JSON.stringify(helperPidFile)}\nfi\nprintf '%s\\n' '${route}'\n`); await chmod(fake, 0o755);
+    const resolve = () => withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 5_000, killGraceMs: 30 }));
+    const resolved = direct ? await withPlatform("win32", resolve) : await resolve();
+    assert.deepEqual(resolved, { prefix: "personal", path: beads, databasePath: path.join(beads, ".beads", "embeddeddolt") }); assert.equal(await readFile(observedFile, "utf8"), "1"); assert.equal(existsSync(helperPidFile), false, `${name} must suppress the detached event flusher`);
+  };
+  try {
+    await run("supervised", false); await run("direct", true);
+    assert.equal(process.env.BD_DISABLE_EVENT_FLUSH, "parent-sentinel");
+    assert.equal(execFileSync(process.execPath, ["-e", "process.stdout.write(process.env.BD_DISABLE_EVENT_FLUSH || '')"], { encoding: "utf8" }), "parent-sentinel", "unrelated subprocesses must retain the parent environment");
+  } finally {
+    if (before === undefined) delete process.env.BD_DISABLE_EVENT_FLUSH; else process.env.BD_DISABLE_EVENT_FLUSH = before;
+    for (const pidFile of helperPidFiles) if (existsSync(pidFile)) { const pid = Number(await readFile(pidFile, "utf8")); try { process.kill(pid, "SIGKILL"); } catch {} await waitForProcessesGone([pid]); }
+  }
+}));
+
+test("Beads route timeout still terminates descendants after the group leader exits first", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
+  const route = JSON.stringify({ prefix: "personal", path: beads, database_path: path.join(beads, ".beads", "embeddeddolt") });
+  await writeFile(fake, `#!/bin/sh\nsleep 5 &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nprintf '%s\\n' '${route}'\nexit 0\n`); await chmod(fake, 0o755);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /timed out after 200ms/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
+  assert.equal(pids.every((pid) => !processExists(pid)), true, "leader-exit-first process group must be gone before rejection"); assert.ok(Date.now() - startedAt < 1_000, "leader-exit-first cleanup must remain bounded");
+}));
+
+test("Beads route timeout escalates after TERM exits the leader but a same-group child resists", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /timed out after 200ms/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
+  assert.equal(pids.every((pid) => !processExists(pid)), true, "TERM-resistant same-group child must be SIGKILLed before rejection"); assert.ok(Date.now() - startedAt < 1_000, "TERM escalation must remain bounded");
+}));
+
+test("Beads route timeout does not leave a resistant same-group child after it closes inherited pipes", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\n( trap '' TERM; exec >/dev/null 2>&1; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
+  const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /timed out after 200ms/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
+  assert.equal(pids.every((pid) => !processExists(pid)), true, "closed-pipe descendant must not escape process-group cleanup"); assert.ok(Date.now() - startedAt < 1_000);
+}));
+
+test("Beads route cancellation is bounded when TERM exits the leader before its resistant child", async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\n( trap '' TERM; while :; do sleep 1; done ) &\nchild=$!\nprintf '%s %s' "$$" "$child" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
+  const controller = new AbortController(); const resolving = withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { signal: controller.signal, timeoutMs: 5_000, killGraceMs: 30 }));
+  for (let attempt = 0; attempt < 100 && !existsSync(pidFile); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(existsSync(pidFile), true); const abortedAt = Date.now(); controller.abort(); await assert.rejects(resolving, /cancelled/);
+  const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); await waitForProcessesGone(pids);
+  assert.equal(pids.every((pid) => !processExists(pid)), true, "cancelled route process group must be gone before rejection"); assert.ok(Date.now() - abortedAt < 1_000, "abort cleanup must remain bounded");
+}));
+
+test("Beads route hard settlement closes leaked pipes without signalling an escaped group", { skip: process.platform !== "linux" }, async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"), escapedPidFile = path.join(root, "escaped-pid"); await mkdir(beads);
+  await writeFile(fake, `#!/bin/sh\nsetsid sh -c 'trap "" TERM; printf "%s" "$$" > "$1"; sleep 5' sh ${JSON.stringify(escapedPidFile)} &\nescaped=$!\nprintf '%s %s' "$$" "$escaped" > ${JSON.stringify(pidFile)}\nwhile :; do sleep 1; done\n`); await chmod(fake, 0o755);
+  let escapedPid = 0;
+  try {
+    const startedAt = Date.now(); await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /cleanup could not be confirmed/);
+    const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); escapedPid = Number((await readFile(escapedPidFile, "utf8")).trim()); await waitForProcessesGone([pids[0]!]);
+    assert.equal(processExists(pids[0]!), false, "direct route child must be reaped before hard settlement"); assert.ok(Date.now() - startedAt < 1_000, "leaked output pipes must not defeat the cleanup deadline");
+  } finally {
+    if (escapedPid > 0) { try { process.kill(-escapedPid, "SIGKILL"); } catch {} try { process.kill(escapedPid, "SIGKILL"); } catch {} await waitForProcessesGone([escapedPid]); assert.equal(processExists(escapedPid), false, "escaped fixture leader must be cleaned by the test"); }
+  }
+}));
+
+test("route supervision never carries a stale numeric PGID after the inner leader exits", { skip: process.platform !== "linux" }, async () => temp(async (root) => {
+  const beads = path.join(root, "beads"), fake = path.join(root, "bd"), pidFile = path.join(root, "pid"), escapedPidFile = path.join(root, "escaped-pid"); await mkdir(beads);
+  const route = JSON.stringify({ prefix: "personal", path: beads, database_path: path.join(beads, ".beads", "embeddeddolt") });
+  await writeFile(fake, `#!/bin/sh\nsetsid sh -c 'trap "" TERM; printf "%s" "$$" > "$1"; sleep 5' sh ${JSON.stringify(escapedPidFile)} &\nescaped=$!\nprintf '%s %s' "$$" "$escaped" > ${JSON.stringify(pidFile)}\nprintf '%s\\n' '${route}'\nexit 0\n`); await chmod(fake, 0o755);
+  const originalKill = process.kill; const parentGroupSignals: Array<{ pid: number; signal: NodeJS.Signals | number | undefined }> = []; let escapedPid = 0;
+  (process as any).kill = ((pid: number, signal?: NodeJS.Signals | number) => { if (pid < 0 && signal !== 0) parentGroupSignals.push({ pid, signal }); return originalKill(pid, signal as NodeJS.Signals | number); });
+  try {
+    await assert.rejects(withBeadsDir(beads, () => resolveWorkerBeadsRouteAsync(fake, root, { timeoutMs: 200, killGraceMs: 30 })), /cleanup could not be confirmed/);
+  } finally { (process as any).kill = originalKill; }
+  try {
+    const pids = (await readFile(pidFile, "utf8")).trim().split(/\s+/).map(Number); escapedPid = Number((await readFile(escapedPidFile, "utf8")).trim()); await waitForProcessesGone([pids[0]!]);
+    assert.deepEqual(parentGroupSignals, [], "the parent must signal only through the live in-group supervisor, never a retained numeric PGID"); assert.equal(processExists(pids[0]!), false); assert.equal(processExists(escapedPid), true, "an unattributable escaped fixture remains for explicit test cleanup");
+  } finally {
+    if (escapedPid > 0) { try { originalKill(-escapedPid, "SIGKILL"); } catch {} try { originalKill(escapedPid, "SIGKILL"); } catch {} await waitForProcessesGone([escapedPid]); assert.equal(processExists(escapedPid), false); }
+  }
+}));
 
 test("Sandbox planning freezes exact runtime provenance and deterministic mounts", async () => temp(async (root) => {
   const workerRoot = path.join(root, "worker"); const codeRoot = path.join(root, "Code"); const input = path.join(root, "input.txt"); await mkdir(workerRoot); await mkdir(codeRoot); await writeFile(input, "evidence\n");
@@ -352,7 +449,7 @@ else exit 9; fi
   const host = spawn(process.execPath, [path.resolve("scripts/worker-host.mjs"), configFile], { detached: true, cwd: workspaceRoot, env: { ...process.env, PI_WORKER_JOB_TOKEN: "job-token-spawned", PI_WORKER_ID: workerId, PI_WORKER_RUN_ID: runId, PI_WORKER_RESULT_FILE: resultFile, PI_WORKER_WORKSPACE_ROOT: workspaceRoot, PI_WORKER_STATE_ROOT: workerRoot, PI_WORKER_SUPERVISION_ROOT: runDir, PI_WORKER_ASYNC_JOB_ROOT: path.join(workerRoot, "async-shell"), PI_WORKER_TASK_IDS: JSON.stringify(["personal-test"]), PI_WORKER_ROLE: "work", PI_WORKER_BD_PATH: fakeBd, PI_WORKER_BEADS_ROUTE: JSON.stringify({ prefix: "personal", path: beadsDir, databasePath: path.join(beadsDir, "db") }), BEADS_DIR: beadsDir, PI_WORKER_AUTHORIZATION_FILE: authorizationFile, PI_WORKER_PROCESS_NONCE: "process-nonce" }, stdio: ["ignore", "pipe", "pipe"] });
   const killTimer = setTimeout(() => { if (host.pid) try { process.kill(-host.pid, "SIGKILL"); } catch {} }, 30_000);
   const [code, stdout, stderr] = await Promise.all([new Promise<number | null>((resolve, reject) => { host.once("error", reject); host.once("exit", resolve); }), collectStream(host.stdout), collectStream(host.stderr)]);
-  clearTimeout(killTimer); assert.equal(code, 0, `${stderr}\nstdout=${stdout}\nsbx=${existsSync(sbxLog) ? await readFile(sbxLog, "utf8") : "missing"}\nrpc=${existsSync(path.join(root, "rpc.trace")) ? await readFile(path.join(root, "rpc.trace"), "utf8") : "missing"}`); assert.equal(existsSync(resultFile), true); assert.equal(existsSync(settledFile), true); assert.match(stdout, /worker_host_result/); const trace = await readFile(path.join(root, "rpc.trace"), "utf8"); for (const label of ["additional-field-rejected", "assigned", "get", "search", "design", "update-status-less", "update-with-status", "result-additional-field-rejected", "identical-retry-after-response-loss", "conflicting-retry-rejected"]) assert.match(trace, new RegExp(`checked:${label}`)); assert.match(trace, /eof/); const sbxArgs = await readFile(sbxLog, "utf8"); assert.match(sbxArgs, new RegExp(`exec --user root --workdir ${workspaceRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} ${sandbox.sandboxName}`));
+  clearTimeout(killTimer); assert.equal(code, 0, `${stderr}\nstdout=${stdout}\nsbx=${existsSync(sbxLog) ? await readFile(sbxLog, "utf8") : "missing"}\nrpc=${existsSync(path.join(root, "rpc.trace")) ? await readFile(path.join(root, "rpc.trace"), "utf8") : "missing"}`); assert.equal(existsSync(resultFile), true); assert.equal(existsSync(settledFile), true); assert.match(stdout, /worker_host_result/); const trace = await readFile(path.join(root, "rpc.trace"), "utf8"); for (const label of ["additional-field-rejected", "assigned", "get", "search", "design", "update-status-less", "update-with-status", "result-additional-field-rejected", "identical-retry-after-response-loss", "conflicting-retry-rejected"]) assert.match(trace, new RegExp(`checked:${label}`)); assert.equal((trace.match(/^in:get_state:/gm) ?? []).length, 1, "get_state is a startup identity check, not a mid-run liveness poll"); assert.match(trace, /eof/); const sbxArgs = await readFile(sbxLog, "utf8"); assert.match(sbxArgs, new RegExp(`exec --user root --workdir ${workspaceRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} ${sandbox.sandboxName}`));
 }));
 
 async function collectStream(stream: NodeJS.ReadableStream): Promise<string> { let value = ""; for await (const chunk of stream) value += chunk; return value; }
@@ -362,7 +459,7 @@ test("sbx RPC shim propagates guest signal termination as nonzero", async () => 
 }));
 
 test("spawned supervisor covers ordering, every result branch, missing-result grace, mutation-drained cancellation, and EOF-to-stop escalation", async () => {
-  for (const scenario of ["missing", "provider-error", "recovered-provider-error", "latest-provider-error", "review-missing", "review-repair", "ignore-eof", "cancel", "cancel-mutation", "cancel-result", "ordering", "outcome-completed", "outcome-needs_input", "outcome-blocked", "outcome-approve", "outcome-request_changes"]) await temp(async (root) => {
+  for (const scenario of ["missing", "provider-error", "recovered-provider-error", "latest-provider-error", "review-missing", "review-repair", "delayed-settled", "settled-before-state", "ignore-eof", "cancel", "cancel-mutation", "cancel-result", "ordering", "outcome-completed", "outcome-needs_input", "outcome-blocked", "outcome-approve", "outcome-request_changes"]) await temp(async (root) => {
     const workerId="worker_20260101000000_aaaaaaaa", runId="run_20260101000000_bbbbbbbb", sessionId=`session-${scenario}`, role=scenario === "review-repair" || scenario === "review-missing" || scenario === "outcome-approve" || scenario === "outcome-request_changes" ? "review" : "work";
     const workerRoot=path.join(root,"worker"), workspaceRoot=path.join(workerRoot,"workspace"), sessionDir=path.join(workerRoot,"session"), runDir=path.join(root,"supervision",runId);
     await mkdir(workspaceRoot,{recursive:true}); await writeFile(path.join(workspaceRoot,"report.md"),"# spawned review\n"); await mkdir(sessionDir,{recursive:true}); await mkdir(path.join(workerRoot,"async-shell")); await mkdir(runDir,{recursive:true});
@@ -379,13 +476,15 @@ test("spawned supervisor covers ordering, every result branch, missing-result gr
     const host=spawn(process.execPath,[path.resolve("scripts/worker-host.mjs"),configFile],{cwd:workspaceRoot,env:{...process.env,PI_WORKER_JOB_TOKEN:`job-${scenario}`,PI_WORKER_ID:workerId,PI_WORKER_RUN_ID:runId,PI_WORKER_RESULT_FILE:resultFile,PI_WORKER_WORKSPACE_ROOT:workspaceRoot,PI_WORKER_STATE_ROOT:workerRoot,PI_WORKER_SUPERVISION_ROOT:runDir,PI_WORKER_ASYNC_JOB_ROOT:path.join(workerRoot,"async-shell"),PI_WORKER_TASK_IDS:JSON.stringify(["personal-test"]),PI_WORKER_ROLE:role,PI_WORKER_BD_PATH:fakeBd,PI_WORKER_BEADS_ROUTE:JSON.stringify({prefix:"personal",path:beadsDir,databasePath:path.join(beadsDir,"db")}),BEADS_DIR:beadsDir,PI_WORKER_AUTHORIZATION_FILE:authorizationFile,PI_WORKER_PROCESS_NONCE:"process-nonce"},stdio:["ignore","pipe","pipe"]});
     if(scenario==="cancel" || scenario==="cancel-mutation" || scenario==="cancel-result"){ await waitForText(rpcTrace,scenario==="cancel-result"?"result-sent":"cancel-ready",15_000); await writeFile(cancellationFile,`${JSON.stringify({version:1,workerId,runId})}\n`); }
     const [code,,stderr]=await Promise.all([new Promise<number|null>((resolve,reject)=>{host.once("error",reject);host.once("exit",resolve)}),collectStream(host.stdout),collectStream(host.stderr)]);
-    const rpc=await readFile(rpcTrace,"utf8"), sbx=await readFile(sbxTrace,"utf8"); assert.match(rpc,/eof/); assert.doesNotMatch(rpc,/signal:/);
+    const rpc=await readFile(rpcTrace,"utf8"), sbx=await readFile(sbxTrace,"utf8"); assert.match(rpc,/eof/); assert.doesNotMatch(rpc,/signal:/); assert.equal((rpc.match(/^in:get_state:/gm) ?? []).length,1,`${scenario} must use get_state only for startup identity`);
     if(scenario==="missing"){assert.notEqual(code,0);assert.match(stderr,/without worker_result_submit/);assert.doesNotMatch(sbx,/^stop /m);}
     if(scenario==="provider-error"){assert.notEqual(code,0);assert.match(stderr,/PRIMARY_PROVIDER_RUNTIME_FAILURE/);assert.doesNotMatch(stderr,/without worker_result_submit/);assert.doesNotMatch(sbx,/^stop /m);}
     if(scenario==="recovered-provider-error"){assert.notEqual(code,0);assert.match(stderr,/without worker_result_submit/);assert.doesNotMatch(stderr,/STALE_PROVIDER_RUNTIME_FAILURE/);assert.doesNotMatch(sbx,/^stop /m);}
     if(scenario==="latest-provider-error"){assert.notEqual(code,0);assert.match(stderr,/LATEST_PROVIDER_RUNTIME_FAILURE/);assert.doesNotMatch(stderr,/STALE_PROVIDER_RUNTIME_FAILURE/);assert.doesNotMatch(stderr,/without worker_result_submit/);assert.doesNotMatch(sbx,/^stop /m);}
     if(scenario==="review-missing"){assert.notEqual(code,0);assert.match(stderr,/without worker_result_submit/);assert.match(rpc,/review-missing-prompt:1/);assert.match(rpc,/review-missing-prompt:2/);assert.doesNotMatch(rpc,/review-missing-prompt:3/);assert.doesNotMatch(sbx,/^stop /m);}
     if(scenario==="review-repair"){assert.equal(code,0,stderr);assert.equal(JSON.parse(await readFile(resultFile,"utf8")).result.outcome,"approve");assert.match(rpc,/checked:review-repair/);}
+    if(scenario==="delayed-settled"){assert.equal(code,0,stderr);assert.ok(rpc.indexOf("provisional-agent-end")>=0 && rpc.indexOf("provisional-agent-end")<rpc.indexOf("authoritative-agent-settled") && rpc.indexOf("authoritative-agent-settled")<rpc.indexOf("eof"),"agent_end must remain provisional until agent_settled");}
+    if(scenario==="settled-before-state"){assert.equal(code,0,stderr);assert.ok(rpc.indexOf("authoritative-agent-settled-before-accepted-state")>=0 && rpc.indexOf("authoritative-agent-settled-before-accepted-state")<rpc.indexOf("accepted-state-after-agent-settled") && rpc.indexOf("accepted-state-after-agent-settled")<rpc.indexOf("eof"),"agent_settled must still wait for accepted typed state");}
     if(scenario==="ignore-eof"){assert.equal(existsSync(settledFile),true);assert.match(sbx,/^stop /m);assert.match(sbx,/stop:settled=yes/);assert.ok(rpc.indexOf("eof")>=0 && rpc.indexOf("eof")<rpc.indexOf("sbx-stop"));}
     if(scenario==="cancel" || scenario==="cancel-mutation" || scenario==="cancel-result"){assert.notEqual(code,0);assert.doesNotMatch(sbx,/^stop /m);if(scenario==="cancel-mutation")assert.match(rpc,/mutation-response:success/);assert.ok(rpc.indexOf("mutation-response:success")<rpc.indexOf("eof"));if(scenario==="cancel-result"){assert.equal(existsSync(resultFile),true);assert.equal(JSON.parse(await readFile(resultFile,"utf8")).result.outcome,"completed");}}
     if(scenario==="ordering"){assert.equal(code,0,stderr);for(const label of ["state-before-hello-rejected","mismatched-hello-rejected","duplicate-hello-rejected","state-additional-field-rejected","state-sequence-replay-rejected"])assert.match(rpc,new RegExp(`checked:${label}`));}

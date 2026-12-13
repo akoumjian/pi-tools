@@ -7,7 +7,7 @@ import path from "node:path";
 import { RpcClient } from "./worker-rpc/rpc-client.js";
 import { captureAsyncJobProcessIdentity } from "../dist/worker-host/extensions/_shared/async-job-process.js";
 import { writeAtomicJson } from "../dist/worker-host/extensions/_shared/atomic-json.js";
-import { checkedWorkerPrompt, requestBoundedInjectedWorkerPrompt } from "../dist/worker-host/extensions/_shared/worker-rpc-prompt.js";
+import { checkedWorkerPrompt } from "../dist/worker-host/extensions/_shared/worker-rpc-prompt.js";
 import { executeWorkerBeadsHostRequest, executeWorkerResultHostRequest } from "../dist/worker-host/extensions/worker/host-runtime.js";
 
 const execFileAsync = promisify(execFile);
@@ -35,6 +35,9 @@ let hostAdmissionState = "open";
 let resultAdmission;
 let admittedMutations = 0;
 const mutationDrainWaiters = new Set();
+const settlementObservers = new Set();
+const signalSettlementChange = () => { setImmediate(() => { for (const observe of settlementObservers) observe(); }); };
+const subscribeSettlementChange = (observe) => { settlementObservers.add(observe); return () => settlementObservers.delete(observe); };
 const client = new RpcClient({
   cliPath: config.sandboxShimPath,
   cwd: config.workspaceRoot,
@@ -56,6 +59,7 @@ const client = new RpcClient({
       if (runtimeState && state.sequence <= runtimeState.sequence) throw new Error("Worker runtime state sequence must increase.");
       runtimeState = state;
       writeAtomicJson(config.stateFile, state);
+      signalSettlementChange();
       return { accepted: true, sequence: state.sequence };
     },
     worker_result_submit: async (payload) => {
@@ -74,7 +78,7 @@ const client = new RpcClient({
         else if (!recoveringAcceptedResult) hostAdmissionState = "open";
         return result;
       } catch (error) { if (!recoveringAcceptedResult) hostAdmissionState = "open"; throw error; }
-      finally { resultAdmission = undefined; }
+      finally { resultAdmission = undefined; signalSettlementChange(); }
     },
     worker_beads_tasks: async (payload) => {
       assertAuthorized("worker_beads_tasks");
@@ -110,16 +114,14 @@ try {
   await client.start();
   if (!acceptedHello) throw new Error("Worker RPC became ready without an accepted runtime hello.");
   const initialState = await client.getState(); assertSessionIdentity(initialState);
-  const resultSettlement = waitForResultSettlement(client, config.resultFile, config.timeoutMs);
+  const resultSettlement = waitForResultSettlement(client, config.resultFile, config.timeoutMs, subscribeSettlementChange);
   const promptStart = observePromptStart(client);
   const promptAttempt = checkedWorkerPrompt(client, config.prompt).then(() => promptStart.acknowledge(), (error) => { if (isPromptResponseTimeout(error) && promptStart.sawCompaction()) return; promptStart.fail(error); });
   await Promise.all([promptAttempt, promptStart.promise, resultSettlement]);
-  const state = await client.getState(); assertSessionIdentity(state);
-  if (state.isStreaming || state.isCompacting || state.pendingMessageCount !== 0) throw new Error(`Worker RPC was not quiescent after result submission: ${JSON.stringify({ isStreaming: state.isStreaming, isCompacting: state.isCompacting, pendingMessageCount: state.pendingMessageCount })}`);
   if (!runtimeState || runtimeState.admissionState !== "accepted" || runtimeState.agentPhase !== "idle" || runtimeState.activeJobCount !== 0 || runtimeState.pendingCompletionFollowUp) throw new Error(`Worker typed runtime state was not quiescent after result submission: ${JSON.stringify(runtimeState)}`);
-  writeAtomicJson(config.settledFile, { version: 1, workerId: config.workerId, runId: config.runId, sessionId: state.sessionId, resultFile: config.resultFile, helloFile: config.helloFile, stateFile: config.stateFile, settledAt: new Date().toISOString() });
+  writeAtomicJson(config.settledFile, { version: 1, workerId: config.workerId, runId: config.runId, sessionId: config.sessionId, resultFile: config.resultFile, helloFile: config.helloFile, stateFile: config.stateFile, settledAt: new Date().toISOString() });
   completedSuccessfully = true;
-  process.stdout.write(`${JSON.stringify({ type: "worker_host_result", workerId: config.workerId, runId: config.runId, sessionId: state.sessionId, resultFile: config.resultFile })}\n`);
+  process.stdout.write(`${JSON.stringify({ type: "worker_host_result", workerId: config.workerId, runId: config.runId, sessionId: config.sessionId, resultFile: config.resultFile })}\n`);
 } finally {
   clearInterval(cancellationWatcher);
   try { await stopBoundedly(); }
@@ -193,32 +195,39 @@ function terminalAssistantRuntimeOutcome(event) {
   const detail = typeof message.errorMessage === "string" && message.errorMessage.trim() ? message.errorMessage.trim() : "Provider/runtime assistant turn failed.";
   return { observed: true, error: detail.length > 4_000 ? `${detail.slice(0, 3_997)}...` : detail };
 }
-function waitForResultSettlement(rpcClient, resultFile, timeoutMs) {
+function waitForResultSettlement(rpcClient, resultFile, timeoutMs, subscribeToSettlementChange) {
   return new Promise((resolve, reject) => {
-    let finished = false; let checking = false; let timeout;
-    const finish = (error) => { if (finished) return; finished = true; if (timeout !== undefined) clearTimeout(timeout); unsubscribe(); if (error) reject(error); else resolve(); };
-    const reconcile = async () => { if (checking || finished) return; checking = true; let idleSince; let requestedReviewResultRepair = false;
-      try { while (!finished) {
-        const state = await rpcClient.getState();
-        const rpcActive = state.isStreaming || state.isCompacting || state.pendingMessageCount !== 0;
-        const typedIdle = runtimeState?.admissionState === "accepted" && runtimeState?.agentPhase === "idle" && runtimeState?.activeJobCount === 0 && !runtimeState?.pendingCompletionFollowUp;
-        if (existsSync(resultFile) && !rpcActive && typedIdle) return finish();
-        if (!existsSync(resultFile) && !rpcActive && runtimeState?.admissionState === "open" && runtimeState?.agentPhase === "idle" && runtimeState?.activeJobCount === 0 && !runtimeState?.pendingCompletionFollowUp) {
-          idleSince ??= Date.now();
-          if (Date.now() - idleSince >= SETTLED_RESULT_GRACE_MS) {
-            if (latestRuntimeError) return finish(new Error(`Worker agent failed before result submission: ${latestRuntimeError}`));
-            if (config.role === "review" && !requestedReviewResultRepair) {
-              requestedReviewResultRepair = true; idleSince = undefined;
-              await requestBoundedInjectedWorkerPrompt(rpcClient, REVIEW_RESULT_REPAIR_PROMPT);
-              await delay(50); continue;
-            }
-            return finish(new Error("Worker turn settled without worker_result_submit."));
-          }
-        } else idleSince = undefined;
-        await delay(50);
-      } }
-      catch (error) { finish(error); } finally { checking = false; } };
-    const unsubscribe = rpcClient.onEvent((event) => { if (event.type === "agent_end" || event.type === "message_end") void reconcile(); });
+    let finished = false; let turnStarted = false; let turnSettled = false; let requestedReviewResultRepair = false; let timeout; let graceTimeout;
+    const clearGraceTimeout = () => { if (graceTimeout !== undefined) { clearTimeout(graceTimeout); graceTimeout = undefined; } };
+    const finish = (error) => {
+      if (finished) return;
+      finished = true; clearGraceTimeout();
+      if (timeout !== undefined) clearTimeout(timeout);
+      unsubscribeEvents(); unsubscribeChanges();
+      if (error) reject(error); else resolve();
+    };
+    const typedAcceptedIdle = () => runtimeState?.admissionState === "accepted" && runtimeState?.agentPhase === "idle" && runtimeState?.activeJobCount === 0 && !runtimeState?.pendingCompletionFollowUp;
+    const typedOpenIdle = () => runtimeState?.admissionState === "open" && runtimeState?.agentPhase === "idle" && runtimeState?.activeJobCount === 0 && !runtimeState?.pendingCompletionFollowUp;
+    const reconcile = () => {
+      if (finished || !turnSettled) { clearGraceTimeout(); return; }
+      if (existsSync(resultFile) && typedAcceptedIdle()) { finish(); return; }
+      if (existsSync(resultFile) || !typedOpenIdle()) { clearGraceTimeout(); return; }
+      if (graceTimeout !== undefined) return;
+      graceTimeout = setTimeout(async () => {
+        graceTimeout = undefined;
+        if (finished || !turnSettled || existsSync(resultFile) || !typedOpenIdle()) return reconcile();
+        if (latestRuntimeError) return finish(new Error(`Worker agent failed before result submission: ${latestRuntimeError}`));
+        if (config.role !== "review" || requestedReviewResultRepair) return finish(new Error("Worker turn settled without worker_result_submit."));
+        requestedReviewResultRepair = true; turnStarted = false; turnSettled = false;
+        try { await checkedWorkerPrompt(rpcClient, REVIEW_RESULT_REPAIR_PROMPT, { streamingBehavior: "followUp" }); }
+        catch (error) { finish(error); }
+      }, SETTLED_RESULT_GRACE_MS);
+    };
+    const unsubscribeChanges = subscribeToSettlementChange(reconcile);
+    const unsubscribeEvents = rpcClient.onEvent((event) => {
+      if (event.type === "agent_start") { turnStarted = true; turnSettled = false; clearGraceTimeout(); return; }
+      if (event.type === "agent_settled" && turnStarted) { turnSettled = true; setImmediate(reconcile); }
+    });
     if (timeoutMs !== undefined) timeout = setTimeout(() => finish(new Error(`Worker result settlement timed out after ${timeoutMs}ms.`)), timeoutMs);
   });
 }

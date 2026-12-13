@@ -36,6 +36,8 @@ Worker registration hashes only the checked-in, packaged worker-runtime files na
 
 `work` and `integration` may submit `completed`, `needs_input`, or `blocked`. `review` may submit `approve`, `request_changes`, `needs_input`, or `blocked`; approve/request-changes requires a retained detailed report artifact. Only the worker system creates `failed` or `cancelled`. Semantic rejection returns coded field errors without sealing. Every accepted result records `outcomeSource` as `worker` or `system`.
 
+The host uses Pi `get_state` once to verify startup session identity. Mid-run settlement is event-driven rather than polled: typed runtime state reported at `agent_end` remains provisional until Pi emits `agent_settled`, and settlement then requires an accepted result plus typed `idle`/zero-job/no-follow-up state. A long tool call or temporarily blocked guest event loop therefore cannot become a false communication failure merely because a periodic `get_state` deadline elapsed; explicit run timeouts, cancellation, result admission, and containment remain fail-closed.
+
 Role instructions are verified regular UTF-8 files under `worker-roles/`. Ambient/project skill discovery remains disabled. The package exposes only `skills/managed-worker-parent/SKILL.md` to parents.
 
 Repository paths must identify contained Git repositories. Artifact paths may identify contained regular files or directories. Work-start repository baselines are parent-validated provenance only: their exact paths and commits are recorded in the prompt but are not mounted and may be unreachable from the worker. These are live workspace pointers, not immutable artifact snapshots. Reviews therefore start only for the latest completed idle subject run.
