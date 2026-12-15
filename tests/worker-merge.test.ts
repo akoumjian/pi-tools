@@ -38,6 +38,42 @@ test("merge test prepares and applies an exact merge commit", () => {
   } finally { f.close(); }
 });
 
+for (const method of ["merge", "squash"] as const) {
+  for (const inherit of [false, true]) {
+    test(`prepared ${method} credits the worker ${inherit ? "with" : "without"} inherited Git identity`, () => {
+      const f = fixture();
+      const originalEnv = process.env;
+      try {
+        const base = git(f.target, ["rev-parse", "HEAD"]);
+        const candidate = commit(f.candidate, "candidate.txt", "candidate\n", "candidate");
+        process.env = { ...originalEnv };
+        if (inherit) Object.assign(process.env, {
+          GIT_AUTHOR_NAME: "Ambient Author", GIT_AUTHOR_EMAIL: "author@example.invalid",
+          GIT_COMMITTER_NAME: "Ambient Committer", GIT_COMMITTER_EMAIL: "committer@example.invalid"
+        });
+        else {
+          delete process.env.GIT_AUTHOR_NAME;
+          delete process.env.GIT_AUTHOR_EMAIL;
+          delete process.env.GIT_COMMITTER_NAME;
+          delete process.env.GIT_COMMITTER_EMAIL;
+        }
+        const options = { preparedRoot: f.preparedRoot, targetRoot: f.targets };
+        const set = prepareWorkerMerges("/parent.jsonl", [{
+          id: "source", candidateRepo: f.candidate, targetRepo: f.target,
+          targetRef: "refs/heads/main", method, commitMessage: `${method} candidate`
+        }], options);
+        assert.equal(applyPreparedWorkerMerges("/parent.jsonl", set.preparedId, options).status, "completed");
+        const identity = "Pi Managed Worker <agent@local.invalid>";
+        assert.equal(git(f.target, ["show", "-s", "--format=%an <%ae>%n%cn <%ce>", "HEAD"]), `${identity}\n${identity}`);
+        assert.equal(git(f.target, ["show", "-s", "--format=%P", "HEAD"]), method === "merge" ? `${base} ${candidate}` : base);
+      } finally {
+        process.env = originalEnv;
+        f.close();
+      }
+    });
+  }
+}
+
 test("merge test retains ordinary conflict state and can transfer the complete set", () => {
   const f = fixture();
   try {

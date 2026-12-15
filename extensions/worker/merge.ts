@@ -201,21 +201,18 @@ function prepareOne(input: Required<Pick<WorkerMergeTestRepositoryInput, "id" | 
   const mergeBase = git(preparedPath, ["merge-base", targetPrivateRef, candidatePrivateRef]);
   let status: PreparedMergeRepository["status"] = "ready";
   let desiredCommit: string | undefined;
-  const identity = commitIdentity(preparedPath, expectedCommit);
-  {
-    try {
-      if (input.method === "merge") runGitIn(preparedPath, ["-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`, "merge", "--no-edit", "--no-ff", "--no-commit", candidatePrivateRef]);
-      else runGitIn(preparedPath, ["-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`, "merge", "--squash", candidatePrivateRef]);
-    } catch {
-      if (unmergedCount(preparedPath) === 0) throw new Error(`Git ${input.method} failed for ${input.id} without conflict state.`);
-      status = "resolution_required";
-    }
-    if (status === "ready") {
-      if (hasIndexChanges(preparedPath)) {
-        runGitIn(preparedPath, ["-c", `user.name=${identity.name}`, "-c", `user.email=${identity.email}`, "commit", "--no-verify", "-m", input.commitMessage]);
-        desiredCommit = git(preparedPath, ["rev-parse", "HEAD"]);
-      } else desiredCommit = expectedCommit;
-    }
+  try {
+    const flags = input.method === "merge" ? ["--no-edit", "--no-ff", "--no-commit"] : ["--squash"];
+    runAsWorker(preparedPath, ["merge", ...flags, candidatePrivateRef]);
+  } catch {
+    if (unmergedCount(preparedPath) === 0) throw new Error(`Git ${input.method} failed for ${input.id} without conflict state.`);
+    status = "resolution_required";
+  }
+  if (status === "ready") {
+    if (hasIndexChanges(preparedPath)) {
+      runAsWorker(preparedPath, ["commit", "--no-verify", "-m", input.commitMessage]);
+      desiredCommit = git(preparedPath, ["rev-parse", "HEAD"]);
+    } else desiredCommit = expectedCommit;
   }
   const conflicts = status === "resolution_required" ? conflictEvidence(preparedPath) : [];
   const overlapCount = conflicts.length;
@@ -292,11 +289,17 @@ function targetCheckoutPath(repo: string, targetRef: string): string | undefined
   }
   return undefined;
 }
-function commitIdentity(repo: string, commit: string): { name: string; email: string } {
-  const value = runGit(["-C", repo, "show", "-s", "--format=%cn%x00%ce", commit]).trim();
-  const [name, email] = value.split("\0");
-  if (!name || !email || /[\r\n]/.test(name) || /[\r\n]/.test(email)) throw new Error("Target commit has no safe committer identity for prepared history.");
-  return { name, email };
+// Pin both roles for these commands only. Neither the target tip nor the
+// parent process identifies the worker creating the integration commit.
+function runAsWorker(repo: string, args: string[]): void {
+  const name = "Pi Managed Worker";
+  const email = "agent@local.invalid";
+  runTrustedGit(["-C", repo, ...args], {
+    env: {
+      GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email,
+      GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email
+    }
+  });
 }
 function unmergedCount(repo: string): number { return git(repo, ["diff", "--name-only", "--diff-filter=U"]).split("\n").filter(Boolean).length; }
 function hasIndexChanges(repo: string): boolean {
