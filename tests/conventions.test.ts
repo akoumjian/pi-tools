@@ -192,6 +192,7 @@ test("pi-tools package files whitelist excludes tests and local runtime artifact
     "scripts/review-provider-context.mjs",
     "scripts/worker-rpc/",
     "scripts/worker-host.mjs",
-    "scripts/worker-sbx-rpc.mjs"
+    "scripts/worker-sbx-rpc.mjs",
+    "scripts/worker-route-supervisor.mjs"
   ]);
 });
