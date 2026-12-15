@@ -12,6 +12,7 @@ Reusable extensions for the [Pi coding agent](https://pi.dev/). The package focu
 - provider-free active-context clipboard snapshots via `/context:copy`
 - robust chunked context compaction via `/compacter`
 - durable Docker Sandbox managed workers with exact-session lifecycle and deterministic merge preparation
+- an opt-in ACP-agent bridge that keeps Pi as the tool executor and approval boundary
 - TUI niceties: tmux/scrollback compatibility, theme preview, compact tool renderers, file-reference picker
 
 Profile-specific assets (personal AGENTS context, auth, model defaults, themes) live in a separate consumer package or local Pi profile, not in this repository.
@@ -67,6 +68,7 @@ Tools (LLM-callable):
 - `searxng_search` — search through a configured SearXNG instance
 - `web_fetch_many` — fetch + cache + readability-extract URLs, hand off non-HTML to `document_parse`
 - `document_parse` — parse PDFs, Office files, spreadsheets, images via LiteParse (opt-in display wrapper)
+- `acp_delegate` — delegate one turn to a host-configured ACP agent through Pi's live tools (opt-in extension; [full docs](docs/extensions/acp-agent.md))
 
 Commands:
 
@@ -309,6 +311,7 @@ Environment overrides for individual values:
 - `PI_TOOL_SAFETY_TRUSTED_WORKSPACE` — treats a path as the active trusted workspace.
 - `SEARXNG_URL`, `SEARXNG_API_KEY` — explicit SearXNG endpoint.
 - `VISUAL`, `EDITOR` — used by `/file:open` for editor handoff.
+- `PI_ACP_AGENT_COMMAND`, `PI_ACP_AGENT_ARGS` — executable and JSON argument array for the explicitly loaded [ACP agent extension](docs/extensions/acp-agent.md).
 
 Model-backed features are opt-in and per-machine: nothing here automatically chooses a provider for you. Run the `*:setup` commands once per machine/profile to pick local/default models.
 

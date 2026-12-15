@@ -1,3 +1,4 @@
+import { isAgyPrimaryModel } from "../_shared/agy-primary-route.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import path from "node:path";
@@ -299,8 +300,10 @@ export default function toolSafetyExtension(api: ExtensionAPI): void {
       return block(decision);
     }
 
-    modelApproval = await requestModelApproval(context, event, decision);
-    decision = applyModelApproval(decision, modelApproval);
+    if (!isAgyPrimaryModel(context.model)) {
+      modelApproval = await requestModelApproval(context, event, decision);
+      decision = applyModelApproval(decision, modelApproval);
+    }
 
     if (decision.action === "allow") {
       writeAudit(context, event, decision, { initialDecision, criteriaDecision, modelApproval });

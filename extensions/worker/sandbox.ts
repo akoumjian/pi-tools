@@ -9,6 +9,7 @@ import { resolveWorkerSandboxPlatform, selectWorkerSandboxRelease } from "../_sh
 import { assertLocalWorkerImage, loadLocalWorkerImage, type LocalWorkerImage } from "../_shared/worker-local-image.js";
 import { isWorkerId } from "../_shared/worker-id.js";
 import { assertReviewWorkspaceLowerIdentity, assertReviewWorkspaceOverlay, createReviewWorkspaceOverlayAsync, planReviewWorkspaceOverlay, type ReviewWorkspaceOverlay } from "./review-workspace.js";
+import { agyBaseCapabilityOf, parseWorkerGuestCapabilities, type WorkerGuestCapabilities } from "../_shared/agy-personal-contract.js";
 
 const execFileAsync = promisify(execFile);
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -39,13 +40,15 @@ export type WorkerSandboxRelease = {
   kit: { reference: string; sha256: string }; image: LocalWorkerImage;
   sandbox: { version: "v0.49.1"; buildCommit: string };
   revisions: { pi: string; profile: string; piTools: string; piDocparser: string };
-  guest: { stagedLockSha256: string; piCli: string; rpcLauncher: string; codingAgentDir: string; resourceManifestSha256: string; runtimeProvenanceSha256: string; extensionPaths: string[]; searxngUrl: string };
+  guest: { stagedLockSha256: string; piCli: string; rpcLauncher: string; codingAgentDir: string; resourceManifestSha256: string; runtimeProvenanceSha256: string; extensionPaths: string[]; searxngUrl: string; capabilities?: WorkerGuestCapabilities };
 };
 export type WorkerSandboxReference = {
   kind: "docker-sandbox"; sandboxName: string; creationNonce: string; workerId: string; runId: string;
   kitReference: string; kitSha256: string; imageReference: string; imageDigest: string; imageArchive: string; imageArchiveSha256: string; sbxVersion: "v0.49.1"; sbxBuildCommit: string; protocolVersion: 1; releaseOrdinal: number;
   workspaceRoot: string; workspaceDevice?: number; workspaceInode?: number; workspaceOwnerUid?: number; workspaceOwnerGid?: number; workingDirectory: string; codeRoot: string; mounts: WorkerSandboxMount[]; reviewOverlay?: ReviewWorkspaceOverlay; piCli: string; rpcLauncher: string; codingAgentDir: string;
   stagedLockSha256: string; resourceManifestSha256: string; runtimeProvenanceSha256: string; extensionPaths: string[]; searxngUrl: string; revisions: WorkerSandboxRelease["revisions"];
+  /** Validated release capability (absent for default releases), carried to observation, host launch, and hello. */
+  capabilities?: WorkerGuestCapabilities;
   requestedCpu?: number; requestedMemoryGiB?: number;
   createEvidenceSha256?: string; inspectEvidenceSha256?: string; sbxVersionEvidenceSha256?: string; observedCpu?: number; observedMemoryBytes?: number; observedSandboxId?: string; observedRuntimeSha256?: string;
 };
@@ -64,12 +67,14 @@ export function readApprovedWorkerSandboxRelease(): WorkerSandboxRelease {
   if (!sandbox || sandbox.version !== SBX_VERSION || !/^[a-f0-9]{40}$/.test(String(sandbox.buildCommit)) || Object.hasOwn(sandbox, "template")) throw new Error("Worker Sandbox release requires exact sbx v0.49.1 identity without template-store state.");
   if (!revisions || ![revisions.pi, revisions.profile, revisions.piTools, revisions.piDocparser].every((revision) => typeof revision === "string" && /^[a-f0-9]{40}$/.test(revision))) throw new Error("Worker Sandbox release revisions must be exact 40-character commits.");
   if (!guest || !SHA256.test(String(guest.stagedLockSha256)) || !path.posix.isAbsolute(String(guest.piCli)) || !path.posix.isAbsolute(String(guest.rpcLauncher)) || guest.codingAgentDir !== "/run/pi-worker/agent" || !SHA256.test(String(guest.resourceManifestSha256)) || !SHA256.test(String(guest.runtimeProvenanceSha256)) || !Array.isArray(guest.extensionPaths) || guest.extensionPaths.length < 1 || !guest.extensionPaths.every((item) => typeof item === "string" && isImmutableGuestExtensionPath(item)) || new Set(guest.extensionPaths).size !== guest.extensionPaths.length || typeof guest.searxngUrl !== "string" || !isCredentialFreeHttpUrl(guest.searxngUrl)) throw new Error("Worker Sandbox release guest paths and resource manifest are invalid.");
+  const capabilities = parseWorkerGuestCapabilities(guest.capabilities, guest.extensionPaths, "Worker Sandbox release");
   const resolved = resolvePiToolsConfigReference(kit.reference, config.path);
   if (resolved instanceof URL) throw new Error("Worker Sandbox releases require a locally verified ordinary kit directory; URL kits cannot prove exact content.");
   const kitReference = realpathSync(resolved);
   if (hashDirectory(kitReference) !== kit.sha256) throw new Error("Worker Sandbox kit content does not match the approved SHA-256.");
   assertKitImageReference(kitReference, image.reference);
-  return { schemaVersion: 2, protocolVersion: 1, releaseOrdinal: releaseOrdinal!, status: "approved", kit: { reference: kitReference, sha256: kit.sha256 }, image: { ...image, archive: { reference: archive, sha256: image.archive.sha256 } }, sandbox: { version: SBX_VERSION, buildCommit: sandbox.buildCommit }, revisions: { ...revisions }, guest: { ...guest, extensionPaths: [...guest.extensionPaths] } };
+  const { capabilities: _unparsed, ...guestFields } = guest;
+  return { schemaVersion: 2, protocolVersion: 1, releaseOrdinal: releaseOrdinal!, status: "approved", kit: { reference: kitReference, sha256: kit.sha256 }, image: { ...image, archive: { reference: archive, sha256: image.archive.sha256 } }, sandbox: { version: SBX_VERSION, buildCommit: sandbox.buildCommit }, revisions: { ...revisions }, guest: { ...guestFields, extensionPaths: [...guest.extensionPaths], ...(capabilities ? { capabilities } : {}) } };
 }
 
 export function resolveWorkerSandboxResources(value?: WorkerSandboxResourceRequest): WorkerSandboxResources {
@@ -96,7 +101,9 @@ export function planWorkerSandbox(input: { workerId: string; runId: string; crea
   const workingDirectory = reviewOverlay?.mergedDirectory ?? realpathSync(input.workingDirectory ?? workspaceRoot);
   if (!reviewOverlay && !pathWithin(workspaceRoot, workingDirectory)) throw new Error("Worker Sandbox working directory must remain beneath its worker root.");
   const mounts = deduplicateMounts([...input.mounts, ...(reviewOverlay ? [{ source: reviewOverlay.lowerDirectory, readOnly: true }] : [])].map((mount) => ({ source: realpathSync(mount.source), ...(mount.readOnly ? { readOnly: true } : {}) })));
-  const reference: WorkerSandboxReference = { kind: "docker-sandbox", sandboxName, creationNonce: input.creationNonce, workerId: input.workerId, runId: input.runId, kitReference: release.kit.reference, kitSha256: release.kit.sha256, imageReference: release.image.reference, imageDigest: release.image.digest, imageArchive: release.image.archive.reference, imageArchiveSha256: release.image.archive.sha256, sbxVersion: release.sandbox.version, sbxBuildCommit: release.sandbox.buildCommit, protocolVersion: release.protocolVersion, releaseOrdinal: release.releaseOrdinal, workspaceRoot, workspaceDevice: Number(workspace.dev), workspaceInode: Number(workspace.ino), workspaceOwnerUid: Number(workspace.uid), workspaceOwnerGid: Number(workspace.gid), workingDirectory, codeRoot, mounts, ...(reviewOverlay ? { reviewOverlay } : {}), piCli: release.guest.piCli, rpcLauncher: release.guest.rpcLauncher, codingAgentDir: release.guest.codingAgentDir, stagedLockSha256: release.guest.stagedLockSha256, resourceManifestSha256: release.guest.resourceManifestSha256, runtimeProvenanceSha256: release.guest.runtimeProvenanceSha256, extensionPaths: [...release.guest.extensionPaths], searxngUrl: release.guest.searxngUrl, revisions: { ...release.revisions }, requestedCpu: resources.cpus, requestedMemoryGiB: resources.memoryGiB };
+  // Re-parse even an injected release: a capability record is never trusted only because the adapter is listed.
+  const capabilities = parseWorkerGuestCapabilities(release.guest.capabilities, release.guest.extensionPaths, "Worker Sandbox release");
+  const reference: WorkerSandboxReference = { kind: "docker-sandbox", sandboxName, creationNonce: input.creationNonce, workerId: input.workerId, runId: input.runId, kitReference: release.kit.reference, kitSha256: release.kit.sha256, imageReference: release.image.reference, imageDigest: release.image.digest, imageArchive: release.image.archive.reference, imageArchiveSha256: release.image.archive.sha256, sbxVersion: release.sandbox.version, sbxBuildCommit: release.sandbox.buildCommit, protocolVersion: release.protocolVersion, releaseOrdinal: release.releaseOrdinal, workspaceRoot, workspaceDevice: Number(workspace.dev), workspaceInode: Number(workspace.ino), workspaceOwnerUid: Number(workspace.uid), workspaceOwnerGid: Number(workspace.gid), workingDirectory, codeRoot, mounts, ...(reviewOverlay ? { reviewOverlay } : {}), piCli: release.guest.piCli, rpcLauncher: release.guest.rpcLauncher, codingAgentDir: release.guest.codingAgentDir, stagedLockSha256: release.guest.stagedLockSha256, resourceManifestSha256: release.guest.resourceManifestSha256, runtimeProvenanceSha256: release.guest.runtimeProvenanceSha256, extensionPaths: [...release.guest.extensionPaths], searxngUrl: release.guest.searxngUrl, revisions: { ...release.revisions }, ...(capabilities ? { capabilities } : {}), requestedCpu: resources.cpus, requestedMemoryGiB: resources.memoryGiB };
   assertWorkerSandboxReference(reference); return reference;
 }
 
@@ -145,13 +152,28 @@ printf 'PI_WORKER_RUNTIME_ROOT_V1\n'`;
   const observedCpu = Number(cpu); const observedMemoryBytes = Number(memory);
   if (!cpu || !memory || !Number.isSafeInteger(observedCpu) || !Number.isSafeInteger(observedMemoryBytes) || resource !== reference.resourceManifestSha256 || !runtimeText) throw new Error("Sandbox did not report its exact approved resources and effective allocation.");
   if (observedCpu !== resources.cpus || observedMemoryBytes < minimumEffectiveMemoryBytes || observedMemoryBytes > memoryLimitBytes) throw new Error(`Sandbox effective allocation violates the requested ${resources.cpus}-CPU/${memoryLimit} limit.`);
-  const runtime = JSON.parse(runtimeText) as Record<string, unknown>; const expectedRuntime = { protocolVersion: reference.protocolVersion, stagedLockSha256: reference.stagedLockSha256, piRevision: reference.revisions.pi, profileRevision: reference.revisions.profile, piToolsRevision: reference.revisions.piTools, piDocparserRevision: reference.revisions.piDocparser, resourceManifestSha256: reference.resourceManifestSha256, extensionPaths: reference.extensionPaths };
-  if (JSON.stringify(runtime) !== JSON.stringify(expectedRuntime)) throw new Error("Sandbox embedded runtime provenance does not match the approved release.");
+  assertEmbeddedRuntimeProvenance(reference, runtimeText);
   const observedRuntimeSha256 = createHash("sha256").update(runtimeText).digest("hex");
   if (observedRuntimeSha256 !== reference.runtimeProvenanceSha256) throw new Error("Sandbox immutable runtime provenance digest does not match the approved release.");
   const canonicalInspect = `${canonicalJson(parseSbxJson(inspected.stdout, "inspect"))}\n`;
   const evidence = `${JSON.stringify(args)}\n${version.stdout}\n${version.stderr}\n${stdout}\n${stderr}\n${canonicalInspect}${inspected.stderr}\n${listedJson.stdout}\n${listedJson.stderr}\n${runtimeRoot.stdout}\n${runtimeRoot.stderr}\n${observed.stdout}\n${observed.stderr}`;
   return { ...reference, ...(reviewOverlay ? { reviewOverlay } : {}), createEvidenceSha256: createHash("sha256").update(evidence).digest("hex"), inspectEvidenceSha256: createHash("sha256").update(canonicalInspect).digest("hex"), sbxVersionEvidenceSha256: createHash("sha256").update(version.stdout).digest("hex"), observedCpu, observedMemoryBytes, ...(observedSandboxId ? { observedSandboxId } : {}), observedRuntimeSha256 };
+}
+
+/**
+ * The image's embedded runtime provenance, exactly: the existing fields plus, only for a capable release, the BASE
+ * capability object (never the release-only evidence digests), in the packaging's key order.
+ */
+export function expectedEmbeddedRuntimeProvenance(reference: WorkerSandboxReference): Record<string, unknown> {
+  return { protocolVersion: reference.protocolVersion, stagedLockSha256: reference.stagedLockSha256, piRevision: reference.revisions.pi, profileRevision: reference.revisions.profile, piToolsRevision: reference.revisions.piTools, piDocparserRevision: reference.revisions.piDocparser, resourceManifestSha256: reference.resourceManifestSha256, extensionPaths: reference.extensionPaths,
+    ...(reference.capabilities ? { capabilities: { agy: agyBaseCapabilityOf(reference.capabilities.agy) } } : {}) };
+}
+
+export function assertEmbeddedRuntimeProvenance(reference: WorkerSandboxReference, runtimeText: string): void {
+  let runtime: unknown;
+  try { runtime = JSON.parse(runtimeText); }
+  catch { throw new Error("Sandbox embedded runtime provenance is not valid JSON."); }
+  if (JSON.stringify(runtime) !== JSON.stringify(expectedEmbeddedRuntimeProvenance(reference))) throw new Error("Sandbox embedded runtime provenance does not match the approved release.");
 }
 
 export async function settleWorkerSandboxAsync(sbxPath: string, reference: WorkerSandboxReference): Promise<void> {
@@ -235,6 +257,8 @@ function assertWorkerSandboxRemovalReference(value: WorkerSandboxReference): voi
   const revisions = value.revisions;
   if (value.kind !== "docker-sandbox" || !SANDBOX_NAME.test(value.sandboxName) || !isWorkerId(value.workerId) || !/^run_[A-Za-z0-9_-]+$/.test(value.runId) || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value.creationNonce) || !SHA256.test(value.kitSha256) || value.protocolVersion !== 1 || !Number.isSafeInteger(value.releaseOrdinal) || value.releaseOrdinal < 1 || !SHA256.test(value.stagedLockSha256) || !SHA256.test(value.resourceManifestSha256) || !SHA256.test(value.runtimeProvenanceSha256) || value.sbxVersion !== SBX_VERSION || !/^[a-f0-9]{40}$/.test(value.sbxBuildCommit) || !Array.isArray(value.extensionPaths) || value.extensionPaths.length < 1 || !value.extensionPaths.every(isImmutableGuestExtensionPath) || new Set(value.extensionPaths).size !== value.extensionPaths.length || typeof value.searxngUrl !== "string" || !isCredentialFreeHttpUrl(value.searxngUrl) || !revisions || ![revisions.pi, revisions.profile, revisions.piTools, revisions.piDocparser].every((item) => /^[a-f0-9]{40}$/.test(item))) throw new Error("Invalid exact Worker Sandbox reference.");
   if (value.sandboxName !== workerSandboxName(value.workerId, value.runId, value.creationNonce)) throw new Error("Worker Sandbox name does not retain its exact worker/run identity and full creation nonce.");
+  const capabilities = parseWorkerGuestCapabilities(value.capabilities, value.extensionPaths, "Worker Sandbox reference");
+  if (capabilities && JSON.stringify(capabilities) !== JSON.stringify(value.capabilities)) throw new Error("Worker Sandbox reference capability is not the exact validated release record.");
   const resourcesAbsent = value.requestedCpu === undefined && value.requestedMemoryGiB === undefined;
   if ((value.requestedCpu === undefined) !== (value.requestedMemoryGiB === undefined)) throw new Error("Invalid partial Worker Sandbox resource request.");
   if (!resourcesAbsent) referenceResources(value, true);

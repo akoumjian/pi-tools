@@ -14,6 +14,7 @@ import {
   spawnAsyncJobProcess
 } from "../_shared/async-job.js";
 import { throwIfAborted } from "../_shared/cancellation.js";
+import { claimRoutedAsyncCompletion, type RoutedAsyncCompletionClaim } from "../_shared/async-completion-route.js";
 import {
   CompletionDeliverySchema,
   resolveCompletionDelivery,
@@ -184,6 +185,7 @@ type JobRuntime = JobMeta & {
   pendingLogDir?: string;
   cancellationEffect?: (signal: NodeJS.Signals) => void;
   groupMonitor?: NodeJS.Timeout;
+  routedCompletionClaim?: RoutedAsyncCompletionClaim;
 };
 
 type JobSummaryDetails = {
@@ -822,6 +824,13 @@ function startJob(
     managedBy: input.managedBy,
     processToken
   });
+  const routedCompletionClaim = input.notifyOnExit
+    ? claimRoutedAsyncCompletion({
+        piSessionId: context.sessionManager.getSessionId(),
+        source: "shell",
+        id: jobId
+      })
+    : undefined;
 
   let child: ChildProcess;
   try {
@@ -834,6 +843,7 @@ function startJob(
       stderrLog: path.join(pendingLogDir, "stderr.log")
     });
   } catch (error) {
+    routedCompletionClaim?.release();
     rmSync(pendingLogDir, { recursive: true, force: true });
     throw error;
   }
@@ -864,6 +874,7 @@ function startJob(
     showInActivity: input.showInActivity ?? true,
     pendingLogDir,
     cancellationEffect: processInput.cancellationEffect,
+    routedCompletionClaim,
     pid
   };
 
@@ -891,6 +902,7 @@ function startJob(
   } catch (cause) {
     runtime.startupError = `Unable to persist spawned async job metadata: ${cause instanceof Error ? cause.message : String(cause)}`;
     runtime.notifyOnExit = false;
+    releaseRoutedCompletion(runtime);
     if (failedBeforeSpawn) runtime.error = runtime.error ? `${runtime.error}; ${runtime.startupError}` : runtime.startupError;
     if (!failedBeforeSpawn) {
       try {
@@ -1189,7 +1201,7 @@ function finalizeJob(
 
 function scheduleCompletionNotification(api: ExtensionAPI, job: JobRuntime): void {
   scheduleCompletionFollowUp(job, {
-    isReady: () => job.completionRuntime.active && !job.startResultPending && job.activeWaiters === 0,
+    isReady: () => (job.completionRuntime.active || job.routedCompletionClaim !== undefined) && !job.startResultPending && job.activeWaiters === 0,
     queue: () => queueCompletionNotification(api, job)
   });
 }
@@ -1217,7 +1229,12 @@ function scheduleCompletionFollowUp(target: CompletionNotificationTarget, option
 }
 
 function queueCompletionNotification(_api: ExtensionAPI, job: JobRuntime): void {
-  if (!job.completionRuntime.active || job.completionNotified || job.reportedInBand || !job.notifyOnExit) return;
+  if (job.completionNotified || job.reportedInBand || !job.notifyOnExit) {
+    releaseRoutedCompletion(job);
+    return;
+  }
+  completeRoutedShellCompletion(job);
+  if (!job.completionRuntime.active) return;
   pendingCompletionNotifications.set(job.jobId, job);
   scheduleCompletionBatchFlush(job.completionRuntime);
 }
@@ -1560,6 +1577,7 @@ function cancelJob(job: JobRuntime, signal: NodeJS.Signals): void {
   job.process.ref();
   job.groupMonitor?.ref();
   job.notifyOnExit = false;
+  releaseRoutedCompletion(job);
   try {
     job.cancellationEffect?.(signal);
     signalAsyncJobExecution(job.pid, job.processToken, signal);
@@ -1971,6 +1989,7 @@ function acknowledgeObservedJobCompletion(job: JobMeta): boolean {
   const runtime = jobs.get(job.jobId);
   const target = runtime ?? job;
   if (!isTerminal(target.status)) return true;
+  if (runtime) releaseRoutedCompletion(runtime);
 
   const priorNotified = target.completionNotified;
   const priorQueued = runtime?.completionFollowUpQueued;
@@ -2009,6 +2028,48 @@ function recordMetadataPersistenceFailure(job: JobMeta, cause: unknown, label: s
   if (!job.error?.includes(failure)) job.error = job.error ? `${job.error}; ${failure}` : failure;
   if (isTerminal(job.status)) job.status = "failed";
 
+}
+
+function completeRoutedShellCompletion(job: JobRuntime): void {
+  const claim = job.routedCompletionClaim;
+  job.routedCompletionClaim = undefined;
+  if (!claim) return;
+  const required = {
+    event: "shell_settled",
+    jobId: job.jobId,
+    ...(job.job_name ? { jobName: job.job_name.slice(0, 256) } : {}),
+    status: job.status,
+    ...(job.exitCode === undefined ? {} : { exitCode: job.exitCode }),
+    ...(job.signal === undefined ? {} : { signal: job.signal }),
+    ...(job.durationMs === undefined ? {} : { durationMs: job.durationMs }),
+    ...(job.error ? { error: job.error.slice(0, 1_000) } : {})
+  };
+  try {
+    const stdout = sanitizeCompletionTail(readLogTail(job.stdoutLog, 40, 4_000));
+    const stderr = sanitizeCompletionTail(readLogTail(job.stderrLog, 40, 4_000));
+    claim.complete({
+      ...required,
+      stdoutLog: job.stdoutLog,
+      stderrLog: job.stderrLog,
+      outputBytes: asyncJobOutputBytes(job.stdoutLog, job.stderrLog),
+      output: {
+        ...(stdout ? { stdoutTail: stdout } : {}),
+        ...(stderr ? { stderrTail: stderr } : {})
+      }
+    });
+  } catch {
+    claim.complete({ ...required, outputUnavailable: true });
+  }
+}
+
+function sanitizeCompletionTail(value: string): string {
+  return stripVTControlCharacters(value).replace(/\0/g, "").slice(-4_000);
+}
+
+function releaseRoutedCompletion(job: JobRuntime): void {
+  const claim = job.routedCompletionClaim;
+  job.routedCompletionClaim = undefined;
+  claim?.release();
 }
 
 function forgetCompletionDelivery(jobId: string): void {

@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import { defineTool, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { activeAsyncShellJobsForOwner, cancelAsyncShellJobsForOwner, cancelPersistedAsyncShellJobsForOwner, hasPendingAsyncShellCompletionFollowUpForOwner, sealAsyncShellCompletionForOwner, subscribeAsyncShellActivity, unsettledPersistedAsyncShellJobsForOwner, type AsyncShellJobOwner } from "../async-shell/index.js";
+import { acpDelegateActivityStatus, subscribeAcpDelegateActivity } from "../_shared/acp-delegate-activity.js";
 import { createWorkerCacheLineageRuntime, registerWorkerCacheLineageRuntimeHooks, validateWorkerCacheLineageRecord, type WorkerCacheLineageRecord } from "./cache-lineage.js";
 import { WorkerBeadsTasksParams, WorkerBeadsTasksReadParams, WorkerReviewResultSubmitParams, WorkerWorkResultSubmitParams } from "./contract.js";
 import { inputJsonSchemaGuideline } from "../_shared/tool-prompt.js";
@@ -41,12 +42,13 @@ export default function workerRuntimeExtension(api: ExtensionAPI): void {
     if (!remoteHost || !identity) return;
     const sequence = ++runtimeSequence;
     const activeJobIds = new Set([...activeAsyncShellJobsForOwner(identity.owner), ...unsettledPersistedAsyncShellJobsForOwner(identity.asyncJobRoot, identity.owner)].filter((job) => job.status === "running" || job.status === "unknown").map((job) => job.jobId));
-    const state = { version: 1, workerId: identity.workerId, runId: identity.runId, sequence, agentPhase, activeJobCount: activeJobIds.size, pendingCompletionFollowUp: hasPendingAsyncShellCompletionFollowUpForOwner(identity.owner), admissionState };
+    const state = { version: 2, workerId: identity.workerId, runId: identity.runId, sequence, agentPhase, activeJobCount: activeJobIds.size, activeDelegateCount: acpDelegateActivityStatus().total, pendingCompletionFollowUp: hasPendingAsyncShellCompletionFollowUpForOwner(identity.owner), admissionState };
     stateDelivery = stateDelivery.catch(() => undefined).then(() => requestHost("worker_runtime_state", state)).then(() => undefined);
     await stateDelivery;
   };
   if (remoteHost && identity) {
     const unsubscribeAsyncActivity = subscribeAsyncShellActivity(() => { void sendRuntimeState().catch(() => {}); });
+    const unsubscribeDelegateActivity = subscribeAcpDelegateActivity(() => { void sendRuntimeState().catch(() => {}); });
     api.on("session_start", async (_event, context) => {
       const provenance = JSON.parse(requiredEnvironment("PI_WORKER_RUNTIME_PROVENANCE")) as Record<string, unknown>;
       await requestHost("worker_runtime_hello", { version: 1, workerId: identity.workerId, runId: identity.runId, role: workerRuntimeRole(), sessionId: context.sessionManager.getSessionId(), ...provenance });
@@ -54,7 +56,7 @@ export default function workerRuntimeExtension(api: ExtensionAPI): void {
     });
     api.on("agent_start", async () => { agentPhase = "active"; await sendRuntimeState(); });
     api.on("agent_end", async () => { agentPhase = "idle"; await sendRuntimeState(); });
-    api.on("session_shutdown", async () => { agentPhase = "shutting_down"; await sendRuntimeState(); unsubscribeAsyncActivity(); });
+    api.on("session_shutdown", async () => { agentPhase = "shutting_down"; await sendRuntimeState(); unsubscribeAsyncActivity(); unsubscribeDelegateActivity(); });
   }
   if (remoteHost) api.on("tool_call", (event) => admissionState === "open" || event.toolName === "worker_result_submit" ? undefined : ({ block: true, reason: "Worker run is sealed during or after result admission." }));
   const cacheLineage = createWorkerCacheLineageRuntime(readCacheLineageEnvironment());
@@ -68,7 +70,7 @@ export default function workerRuntimeExtension(api: ExtensionAPI): void {
       inputJsonSchemaGuideline("worker_beads_tasks", WorkerBeadsTasksParams),
       "worker_beads_tasks constraints: Reads and canonical design chunks share a 64 KiB provider-visible response ceiling. Updates append notes and may set only in_progress or blocked; review workers cannot update. The adapter never exposes the database, routing, or arbitrary commands."
     ],
-    parameters: workerRuntimeRole() === "review" ? WorkerBeadsTasksReadParams : WorkerBeadsTasksParams, executionMode: "sequential",
+    parameters: workerRuntimeRole() === "review" ? WorkerBeadsTasksReadParams : WorkerBeadsTasksParams, exposure: "model-only", executionMode: "sequential",
     async execute(_id, params): Promise<AgentToolResult<unknown>> {
       validateBeadsAction(params);
       if (!remoteHost) throw new Error("worker_beads_tasks requires the managed RPC host runtime.");
@@ -84,7 +86,7 @@ export default function workerRuntimeExtension(api: ExtensionAPI): void {
       inputJsonSchemaGuideline("worker_result_submit", workerRuntimeRole() === "review" ? WorkerReviewResultSubmitParams : WorkerWorkResultSubmitParams),
       "worker_result_submit constraints: Rejected semantic results return stable coded field errors and do not seal the run. The runtime canonicalizes every reported path, rejects Git roots in artifacts, requires completed reviewers to report a non-empty ordinary report file, and internally reconciles owned work before acceptance."
     ],
-    parameters: workerRuntimeRole() === "review" ? WorkerReviewResultSubmitParams : WorkerWorkResultSubmitParams, executionMode: "sequential",
+    parameters: workerRuntimeRole() === "review" ? WorkerReviewResultSubmitParams : WorkerWorkResultSubmitParams, exposure: "model-only", executionMode: "sequential",
     async execute(_id, params): Promise<AgentToolResult<WorkerResultDetails>> {
       if (!remoteHost) throw new Error("worker_result_submit requires the managed RPC host runtime.");
       const guest = workerGuestIdentity();
@@ -131,6 +133,8 @@ export default function workerRuntimeExtension(api: ExtensionAPI): void {
 }
 
 async function reconcileGuestOwnedWork(identity: { owner: AsyncShellJobOwner; asyncJobRoot: string }): Promise<void> {
+  const delegateActivity = acpDelegateActivityStatus();
+  if (delegateActivity.total > 0) throw new Error(`Owned ACP delegate work is not quiescent: ${delegateActivity.active} active, ${delegateActivity.unresolved} unresolved teardown.`);
   sealAsyncShellCompletionForOwner(identity.owner);
   await cancelAsyncShellJobsForOwner(identity.owner, "SIGTERM", 2_000);
   await cancelPersistedAsyncShellJobsForOwner(identity.asyncJobRoot, identity.owner, 2_000);

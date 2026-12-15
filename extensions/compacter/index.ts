@@ -1,3 +1,4 @@
+import { isAgyPrimaryModel } from "../_shared/agy-primary-route.js";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { normalizeContext, type Api, type AssistantMessage, type Model, type Provider, type ProviderHeaders, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import {
@@ -273,6 +274,7 @@ async function runCompacter(
   context: ExtensionContext,
   api: ExtensionAPI
 ): Promise<CompactionResult<CompacterDetails>> {
+  if (isAgyPrimaryModel(context.model)) throw new Error("Compacter is unavailable in an agy-only session.");
   const resolved = resolveExtensionModel({
     registry: context.modelRegistry,
     requested: manualRun?.model,

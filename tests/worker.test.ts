@@ -68,17 +68,18 @@ test("artifact paths reject exact standalone, shallow, nested, worktree, and bar
 
 test("parent extension exposes only the v2 worker tool and command surface", async () => {
   const { registerWorkerExtension } = await import("../extensions/worker/index.js");
-  const tools: string[] = [];
+  const tools: Array<{ name: string; exposure?: string }> = [];
   const commands: string[] = [];
   const api = {
-    registerTool(tool: { name: string }) { tools.push(tool.name); },
+    registerTool(tool: { name: string; exposure?: string }) { tools.push(tool); },
     registerCommand(name: string) { commands.push(name); },
     registerMessageRenderer() {},
     on() {},
     sendMessage() {}
   } as never;
   registerWorkerExtension(api);
-  assert.deepEqual(tools.sort(), ["worker_control", "worker_merge_apply", "worker_merge_test", "worker_run"]);
+  assert.deepEqual(tools.map((tool) => tool.name).sort(), ["worker_control", "worker_merge_apply", "worker_merge_test", "worker_run"]);
+  assert.equal(tools.every((tool) => tool.exposure === "model-only"), true, "parent control-plane tools stay directly model-visible but are unavailable to nested orchestrators");
   assert.deepEqual(commands.sort(), ["worker:cancel", "worker:cleanup", "worker:discard", "worker:list", "worker:logs", "worker:show", "worker:view"]);
 });
 
@@ -98,6 +99,7 @@ test("worker_run work start persists a v2 registry receipt before deferred launc
     const context = extensionToolContext({ cwd: root, sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => "parent" }, modelRegistry: { hasConfiguredAuth: () => true, getAll: () => [model] }, isIdle: () => true, hasPendingMessages: () => false, ui: { notify() {} } } as unknown as ExtensionContext);
     for (const handler of handlers.get("session_start") ?? []) await handler({}, context);
     const tool = tools.find((candidate) => candidate.name === "worker_run")!;
+    assert.equal(tool.exposure, "model-only");
     const result = await tool.execute!("call", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "Implement." }] }, new AbortController().signal, undefined, context);
     const receipt = (result.details as { runs: Array<{ workerId: string; runId: string; role: string; status: string }> }).runs[0]!;
     assert.equal(receipt.role, "work"); assert.equal(receipt.status, "queued"); assert.deepEqual((receipt as any).resources, { cpus: 1, memoryGiB: 4 });
@@ -114,6 +116,7 @@ test("parent tool labels and approved copy remain exact and schemas carry field 
   const tools: ToolDefinition[] = [];
   registerWorkerExtension({ registerTool(tool: ToolDefinition) { tools.push(tool); }, registerCommand() {}, registerMessageRenderer() {}, on() {}, sendMessage() {} } as unknown as ExtensionAPI);
   const run = tools.find((tool) => tool.name === "worker_run")!; const control = tools.find((tool) => tool.name === "worker_control")!; const apply = tools.find((tool) => tool.name === "worker_merge_apply")!;
+  assert.equal(tools.every((tool) => tool.exposure === "model-only"), true);
   assert.equal(run.label, "Run Workers"); assert.equal(run.promptSnippet, "Start work, review, or integration workers, or resume previous workers."); assert.match(run.description, /Each new worker receives its role-specific inputs/);
   assert.equal(control.label, "Manage Workers"); assert.equal(control.description, "List and manage durable workers. Use `list`, `runs`, and `get` for retained lifecycle evidence; `inventory` for bounded Beads-derived cleanup classes; `preserve` for explicit atomic non-Git artifact copies; `cancel` to stop active work; and exact batched `discard` for idle current-session workers or prepared sets after complete preflight.");
   assert.equal(apply.label, "Apply Prepared Repository Merges"); assert.match(apply.description, /Applying multiple repositories is not atomic/);
