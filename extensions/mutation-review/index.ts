@@ -1,3 +1,4 @@
+import { isAgyPrimaryModel } from "../_shared/agy-primary-route.js";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -269,6 +270,9 @@ async function reviewMutationToolCall(event: ToolCallEvent, context: ExtensionCo
     };
   }
 
+  if (isAgyPrimaryModel(context.model)) {
+    return { block: true, reason: "This write needs independent mutation review, which cannot run inside an agy-only session." };
+  }
   context.ui.setStatus(STATUS_KEY, `mutation review · ${event.toolName}`);
   try {
     const review = await runMutationReviewSubagent(context, proposal, settings);
