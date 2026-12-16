@@ -1,33 +1,37 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
-import { MANAGED_PERSONAL_AGY_LIVE_MODE } from "../_shared/agy-personal-contract.js";
-import { assertManagedAgyPrimaryRoute } from "../_shared/agy-primary-route.js";
-import type { ManagedPersonalAgyLiveTrialSelection } from "./agy-personal.js";
+import { inspectManagedPersonalAgyLiveSource } from "./agy-personal.js";
 
-type WorkIdentity = Pick<ManagedPersonalAgyLiveTrialSelection, "workerId" | "runId"> & { modelSelection: string; role: string };
-
-/** Operator-owned input; user/model tool arguments never supply mount sources. */
-export function readAgyPrimarySandboxSelection(agentDir: string, input: WorkIdentity): ManagedPersonalAgyLiveTrialSelection {
-  assertManagedAgyPrimaryRoute(input.modelSelection, input.role);
-  const configPath = path.join(agentDir, "agy-sandbox.json");
+/** Read only the operator's Pi login profile. Never take a path from a project or worker request. */
+export function readAgyLoginConfig(configPath: string): { agy: string; bwrap?: string; credentialSource: string } | undefined {
+  if (process.platform !== "linux") return undefined;
   let fd: number;
   try { fd = openSync(configPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("agy primary Sandbox requires an operator-owned agy-sandbox.json.");
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
   try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0 || stat.size > 8192) {
-      throw new Error("agy-sandbox.json must be an owner-only, bounded ordinary file.");
+    const file = fstatSync(fd);
+    if (!file.isFile() || file.uid !== process.getuid?.() || file.nlink !== 1 || (file.mode & 0o077) !== 0 || file.size > 8192) {
+      throw new Error("agy-primary.json must be an owner-only ordinary file on Linux.");
     }
     const config = JSON.parse(readFileSync(fd, "utf8"));
-    if (config?.version !== 1 || Object.keys(config).some(key => !["version", "credentialSource", "readFixture"].includes(key))) {
-      throw new Error("Invalid agy-sandbox.json schema version or fields.");
+    if (config?.version !== 1 || typeof config.agy !== "string" || !path.isAbsolute(config.agy) ||
+        typeof config.credentialSource !== "string" || !path.isAbsolute(config.credentialSource) ||
+        (config.bwrap !== undefined && (typeof config.bwrap !== "string" || !path.isAbsolute(config.bwrap))) ||
+        Object.keys(config).some(key => !["version", "agy", "credentialSource", "bwrap"].includes(key))) {
+      throw new Error("agy-primary.json needs version 1 and exact absolute agy and dedicated credentialSource paths.");
     }
-    // The existing host admission revalidates the dedicated paths and bounded file manifest before mounting.
-    return { version: 1, mode: MANAGED_PERSONAL_AGY_LIVE_MODE, workerId: input.workerId, runId: input.runId,
-      liveTrial: { account: "dedicated-test-account", egress: "sandbox-guest-network" },
-      credentialSource: config.credentialSource, readFixture: config.readFixture };
+    return config;
   } finally { closeSync(fd); }
+}
+
+export function workerAgyLogin(agentDir: string) {
+  const config = readAgyLoginConfig(path.join(agentDir, "agy-primary.json"));
+  if (!config) return undefined;
+  if (path.dirname(config.credentialSource) !== realpathSync(agentDir) || !/^agy-login\.[a-zA-Z0-9]{6}$/.test(path.basename(config.credentialSource))) {
+    throw new Error("Worker agy requires a dedicated /agy:login enrollment.");
+  }
+  return inspectManagedPersonalAgyLiveSource(config.credentialSource);
 }

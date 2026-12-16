@@ -35,6 +35,12 @@ export function preferredWorkerModel(role: WorkerRole, explicit?: string, settin
   return [...settings.modelPreferences[role]];
 }
 
+/** Apply before any provider-specific dispatch, including retained review selections. */
+export function independentWorkerCandidates(selections: string[], subjectProvider?: string): string[] {
+  if (!subjectProvider) return selections;
+  return selections.filter(selection => !selection.startsWith(`${subjectProvider}/`));
+}
+
 function normalizeSelections(value: unknown, role: WorkerRole, source: string): string[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 8) throw new Error(`${source} modelPreferences.${role} must contain 1-8 exact selections.`);
   const selections = value.map((item, index) => normalizeSelection(item, `${source} modelPreferences.${role}[${index}]`));

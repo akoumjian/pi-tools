@@ -13,13 +13,13 @@ import { workerHostJobIdentity } from "../_shared/worker-host-job.js";
 import type { WorkerRole } from "./registry.js";
 import type { WorkerSandboxReference } from "./sandbox.js";
 import type { WorkerCacheLineageRecord } from "./cache-lineage.js";
-import { MANAGED_PERSONAL_AGY_ENV, hasAttestedManagedPersonalAgyAdapter, parseManagedPersonalAgyGuestSelection, parseWorkerGuestCapabilities, type ManagedPersonalAgyGuestSelection, type WorkerGuestCapabilities } from "../_shared/agy-personal-contract.js";
+import { isEnrolledAgyIntent, MANAGED_PERSONAL_AGY_ENV, hasAttestedManagedPersonalAgyAdapter, parseManagedPersonalAgyGuestSelection, parseWorkerGuestCapabilities, type ManagedPersonalAgyGuestSelection, type WorkerGuestCapabilities } from "../_shared/agy-personal-contract.js";
 
 export type WorkerBeadsRoute = { prefix: "personal"; path: string; databasePath: string };
 export type WorkerLaunchRecord = {
   workerId: string; runId: string; jobId: string; sessionId: string; sessionFile: string; workerRoot: string; workspaceRoot: string;
   taskIds: string[]; role: WorkerRole; modelSelection: string; cacheLineage?: WorkerCacheLineageRecord;
-  /** Host-provisioned private agy selection; only ever set for an exact selected work run. */
+  /** Host-provisioned private agy selection; only ever set for an exact selected run. */
   personalAgy?: ManagedPersonalAgyGuestSelection;
 };
 export type WorkerRuntimeProvenance = { protocolVersion: 1; sandboxName: string; creationNonce: string; piRevision: string; profileRevision: string; piToolsRevision: string; piDocparserRevision: string; stagedLockSha256: string; resourceManifestSha256: string; runtimeProvenanceSha256: string; imageDigest: string; kitSha256: string; sbxVersion: "v0.49.1"; sbxBuildCommit: string; inspectEvidenceSha256: string; sbxVersionEvidenceSha256: string; extensionPaths: string[]; capabilities?: WorkerGuestCapabilities; observedSandboxId?: string; observedRuntimeSha256: string };
@@ -110,13 +110,18 @@ export function managedAgyPrimaryWorkerRoute(selection: string, role: WorkerRole
   return selection;
 }
 
-/** The guest selection is delivered only through this hash-bound launch manifest, for the exact attested work run. */
+/** The guest selection is delivered only through this hash-bound launch manifest, for the exact attested run. */
 export function verifiedPersonalAgyEnvironment(record: WorkerLaunchRecord, sandbox: WorkerSandboxReference): string {
   const text = JSON.stringify(record.personalAgy);
   const selection = parseManagedPersonalAgyGuestSelection(text);
   // Both the selection and the release capability are exact-parsed against the same pinned record.
   const releaseCapabilities = parseWorkerGuestCapabilities(sandbox.capabilities, sandbox.extensionPaths, "Worker Sandbox reference");
-  if (record.role !== "work" || selection.workerId !== record.workerId || selection.runId !== record.runId || sandbox.workerId !== record.workerId || sandbox.runId !== record.runId || sandbox.reviewOverlay || !hasAttestedManagedPersonalAgyAdapter(sandbox.extensionPaths) || !releaseCapabilities) {
+  const intent = "liveTrial" in selection ? selection.liveTrial : undefined;
+  if (isEnrolledAgyIntent(intent)) {
+    assertManagedAgyPrimaryRoute(record.modelSelection, record.role);
+    if (intent.role !== record.role) throw new Error("Enrolled agy role mismatch.");
+  } else if (record.role !== "work") throw new Error("Personal agy trial requires a capable work Sandbox.");
+  if (selection.workerId !== record.workerId || selection.runId !== record.runId || sandbox.workerId !== record.workerId || sandbox.runId !== record.runId || Boolean(sandbox.reviewOverlay) !== (record.role === "review") || !hasAttestedManagedPersonalAgyAdapter(sandbox.extensionPaths) || !releaseCapabilities) {
     throw new Error("Personal agy launch selection does not match this exact attested capable work Sandbox.");
   }
   return text;

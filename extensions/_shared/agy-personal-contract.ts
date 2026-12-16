@@ -182,6 +182,13 @@ export function managedPersonalAgyReadTargets(files: ManagedPersonalAgyFixtureFi
  * and copied only inside the disposable guest. Its typed intent is explicit and exact; there is no default.
  */
 export const MANAGED_PERSONAL_AGY_LIVE_MODE = "personal-free-live-trial";
+/** An enrolled primary uses the ordinary worker catalog; trials stay fixture-only. */
+export type EnrolledAgyIntent = { account: "pi-login"; egress: "sandbox-guest-network"; role: "work" | "review" | "integration" };
+export function isEnrolledAgyIntent(value: unknown): value is EnrolledAgyIntent {
+  return isRecord(value) && Object.keys(value).length === 3 && value.account === "pi-login" &&
+    value.egress === "sandbox-guest-network" && typeof value.role === "string" && ["work", "review", "integration"].includes(value.role);
+}
+
 export const MANAGED_PERSONAL_AGY_LIVE_INTENT = Object.freeze({ account: "dedicated-test-account", egress: "sandbox-guest-network" } as const);
 export const MANAGED_PERSONAL_AGY_GUEST_GENERATION = `${MANAGED_PERSONAL_AGY_GUEST_ROOT}/.generation`;
 /**
@@ -231,7 +238,7 @@ type ManagedPersonalAgyCommonGuestSelection = {
 
 export type ManagedPersonalAgyLiveGuestSelection = ManagedPersonalAgyCommonGuestSelection & {
   mode: typeof MANAGED_PERSONAL_AGY_LIVE_MODE;
-  liveTrial: { account: "dedicated-test-account"; egress: "sandbox-guest-network" };
+  liveTrial: typeof MANAGED_PERSONAL_AGY_LIVE_INTENT | EnrolledAgyIntent;
   readFixtureSha256: string;
   sourceManifestSha256: string;
   provisionGeneration: string;
@@ -292,6 +299,7 @@ function parseLiveGuestSelection(value: Record<string, unknown>): ManagedPersona
   if (JSON.stringify(Object.keys(value).sort()) !== JSON.stringify([...keys].sort())) throw new Error("Personal agy live-trial selection fields are invalid.");
   const agy = value.agy;
   const readFiles = value.readFiles;
+  const enrolled = isEnrolledAgyIntent(value.liveTrial);
   if (
     value.version !== 1 ||
     typeof value.workerId !== "string" || !/^worker_[A-Za-z0-9_-]{1,128}$/.test(value.workerId) ||
@@ -302,10 +310,10 @@ function parseLiveGuestSelection(value: Record<string, unknown>): ManagedPersona
     value.model !== MANAGED_PERSONAL_AGY_MODEL ||
     JSON.stringify(value.catalog) !== JSON.stringify(MANAGED_PERSONAL_AGY_CATALOG) ||
     value.keyringDir !== MANAGED_PERSONAL_AGY_GUEST_KEYRING || value.cliStateDir !== MANAGED_PERSONAL_AGY_GUEST_CLI_STATE ||
-    !Array.isArray(readFiles) || readFiles.length < 1 || readFiles.length > MANAGED_PERSONAL_AGY_LIMITS.readFiles ||
+    !Array.isArray(readFiles) || (enrolled ? readFiles.length !== 0 : readFiles.length < 1) || readFiles.length > MANAGED_PERSONAL_AGY_LIMITS.readFiles ||
     readFiles.some((entry) => typeof entry !== "string" || !entry.startsWith(`${MANAGED_PERSONAL_AGY_GUEST_READ}/`) || !READ_NAME.test(entry.slice(MANAGED_PERSONAL_AGY_GUEST_READ.length + 1))) ||
     new Set(readFiles).size !== readFiles.length || JSON.stringify([...readFiles].sort()) !== JSON.stringify(readFiles) ||
-    !isRecord(value.liveTrial) || JSON.stringify(value.liveTrial) !== JSON.stringify(MANAGED_PERSONAL_AGY_LIVE_INTENT) ||
+    !isRecord(value.liveTrial) || (!enrolled && JSON.stringify(value.liveTrial) !== JSON.stringify(MANAGED_PERSONAL_AGY_LIVE_INTENT)) ||
     typeof value.readFixtureSha256 !== "string" || !SHA256.test(value.readFixtureSha256) ||
     typeof value.sourceManifestSha256 !== "string" || !SHA256.test(value.sourceManifestSha256) ||
     typeof value.provisionGeneration !== "string" || !UUID.test(value.provisionGeneration) ||
