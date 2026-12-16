@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -32,12 +32,14 @@ test("official enrollment sealing publishes only a private reference and never r
   const root = await mkdtemp(path.join(tmpdir(), "agy-enrollment-fixture-"));
   try {
     const { agent, work, cli } = await fixture(root);
+    await chmod(agent, 0o775);
     const external = path.join(root, "not-in-profile");
     await writeFile(external, "synthetic-outside-fixture");
     await symlink(external, path.join(cli, "ignored-link"));
     await writeFile(path.join(cli, "state.json"), "{}", { mode: 0o400 });
     const source = sealAgyProviderLogin(agent, work, "/example/agy", "/example/bwrap");
     const config = path.join(agent, "agy-primary.json");
+    assert.equal((await lstat(agent)).mode & 0o777, 0o775);
     assert.equal((await lstat(source)).mode & 0o777, 0o700);
     assert.equal((await lstat(config)).mode & 0o777, 0o600);
     assert.deepEqual(JSON.parse(await readFile(config, "utf8")), { version: 1, agy: "/example/agy", bwrap: "/example/bwrap", credentialSource: source });
@@ -45,6 +47,21 @@ test("official enrollment sealing publishes only a private reference and never r
     assert.equal((await lstat(path.join(source, "keyring/login.keyring"))).mode & 0o777, 0o400);
     assert.throws(() => sealAgyProviderLogin(agent, work, "/example/agy", "/example/bwrap"), /not replaced/);
     assert.equal((await readdir(agent)).length, 2);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("group write is allowed only on the Pi directory, not on enrollment inputs", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agy-enrollment-modes-"));
+  try {
+    const { agent, work, cli } = await fixture(root);
+    await writeFile(path.join(cli, "state.json"), "{}", { mode: 0o400 });
+    const seal = () => sealAgyProviderLogin(agent, work, "/example/agy", "/example/bwrap");
+    await chmod(agent, 0o777);
+    assert.throws(seal, /world write/);
+    await chmod(agent, 0o775);
+    await chmod(path.join(work, "unlock"), 0o620);
+    assert.throws(seal, /private and canonical/);
+    assert.deepEqual(await readdir(agent), []);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

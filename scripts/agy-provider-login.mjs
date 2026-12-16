@@ -10,6 +10,15 @@ import { fileURLToPath } from 'node:url';
 import { MANAGED_PERSONAL_AGY_SHA256, MANAGED_PERSONAL_AGY_LIVE_LIMITS } from '../dist/worker-host/extensions/_shared/agy-personal-contract.js';
 import { startLocalEgress } from '../extensions/acp-agent/agy-local-egress.mjs';
 
+// Pi's existing directory may be shared with a trusted group. This exception
+// never applies to the dedicated login state or its inputs.
+function checkAgentDirectory(directory) {
+  const stat = lstatSync(directory);
+  if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o002) !== 0 || realpathSync(directory) !== directory) {
+    throw new Error('Expected a canonical, user-owned Pi directory without world write access.');
+  }
+}
+
 function metadata(file) {
   const stat = lstatSync(file);
   if (stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0 || realpathSync(file) !== file) {
@@ -50,6 +59,7 @@ function copyCli(from, to) {
 
 /** Publish only a fresh source reference after official agy exits; never replace existing operator configuration. */
 export function sealAgyProviderLogin(agentDir, work, agy, bwrap) {
+  checkAgentDirectory(agentDir);
   const config = path.join(agentDir, 'agy-primary.json');
   if (lstatSync(config, { throwIfNoEntry: false })) throw new Error('Existing agy configuration was not replaced.');
   const target = mkdtempSync(path.join(agentDir, 'agy-login.'));
@@ -133,7 +143,8 @@ async function login([directory, vendorPath = '/usr/local/bin/agy', launcherPath
   }
   if (!directory || !path.isAbsolute(directory) || !path.isAbsolute(vendorPath) || !path.isAbsolute(launcherPath)) throw new Error('Absolute runtime and Pi user directory paths required.');
   const agentDir = realpathSync(directory), agy = realpathSync(vendorPath), bwrap = realpathSync(launcherPath);
-  if (!metadata(agentDir).isDirectory() || lstatSync(path.join(agentDir, 'agy-primary.json'), { throwIfNoEntry: false })) throw new Error('agy is already configured, or the Pi user directory is invalid.');
+  checkAgentDirectory(agentDir);
+  if (lstatSync(path.join(agentDir, 'agy-primary.json'), { throwIfNoEntry: false })) throw new Error('agy is already configured.');
   const binary = lstatSync(agy), launcher = lstatSync(bwrap);
   if (!binary.isFile() || (binary.mode & 0o7022) !== 0 || binary.size > 512 * 1024 * 1024 ||
       createHash('sha256').update(readFileSync(agy)).digest('hex') !== MANAGED_PERSONAL_AGY_SHA256 ||
