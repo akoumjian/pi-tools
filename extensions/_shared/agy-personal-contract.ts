@@ -1,3 +1,4 @@
+import { isGeminiId } from "./agy-primary-route.js";
 import { createHash } from "node:crypto";
 
 /**
@@ -228,7 +229,7 @@ type ManagedPersonalAgyCommonGuestSelection = {
   runId: string;
   adapterPath: typeof MANAGED_PERSONAL_AGY_ADAPTER_PATH;
   agy: { path: typeof MANAGED_PERSONAL_AGY_EXECUTABLE; version: typeof MANAGED_PERSONAL_AGY_VERSION; sha256: typeof MANAGED_PERSONAL_AGY_SHA256 };
-  model: typeof MANAGED_PERSONAL_AGY_MODEL;
+  model: string;
   catalog: ["read_many"];
   keyringDir: typeof MANAGED_PERSONAL_AGY_GUEST_KEYRING;
   cliStateDir: typeof MANAGED_PERSONAL_AGY_GUEST_CLI_STATE;
@@ -307,7 +308,7 @@ function parseLiveGuestSelection(value: Record<string, unknown>): ManagedPersona
     value.adapterPath !== MANAGED_PERSONAL_AGY_ADAPTER_PATH ||
     !isRecord(agy) || JSON.stringify(Object.keys(agy).sort()) !== JSON.stringify(["path", "sha256", "version"]) ||
     agy.path !== MANAGED_PERSONAL_AGY_EXECUTABLE || agy.version !== MANAGED_PERSONAL_AGY_VERSION || agy.sha256 !== MANAGED_PERSONAL_AGY_SHA256 ||
-    value.model !== MANAGED_PERSONAL_AGY_MODEL ||
+    (enrolled ? !isGeminiId(value.model) : value.model !== MANAGED_PERSONAL_AGY_MODEL) ||
     JSON.stringify(value.catalog) !== JSON.stringify(MANAGED_PERSONAL_AGY_CATALOG) ||
     value.keyringDir !== MANAGED_PERSONAL_AGY_GUEST_KEYRING || value.cliStateDir !== MANAGED_PERSONAL_AGY_GUEST_CLI_STATE ||
     !Array.isArray(readFiles) || (enrolled ? readFiles.length !== 0 : readFiles.length < 1) || readFiles.length > MANAGED_PERSONAL_AGY_LIMITS.readFiles ||

@@ -39,8 +39,11 @@ test("managed primary route is exact for all roles, and requires provisioned aut
   assert.throws(() => managedAgyPrimaryWorkerRoute(selected, "work", false), /explicitly selected/);
   assert.equal(managedAgyPrimaryWorkerRoute(selected, "review", true), selected);
   assert.equal(managedAgyPrimaryWorkerRoute(selected, "integration", true), selected);
-  assert.throws(() => managedAgyPrimaryWorkerRoute("agy/gemini-4-hydrogen:off", "work", true), /exact Hydrogen/);
-  assert.throws(() => managedAgyPrimaryWorkerRoute("agy/gemini-4-neon:high", "work", true), /exact Hydrogen/);
+  assert.throws(() => managedAgyPrimaryWorkerRoute("agy/gemini-4-hydrogen:max", "work", true), /exact Gemini/);
+  assert.equal(managedAgyPrimaryWorkerRoute("agy/gemini-4-neon:high", "work", true), "agy/gemini-4-neon:high");
+  for (const invalid of ["agy/other:high", "agy/gemini-4-neon:high:low", "agy/gemini-../unsafe:low"]) {
+    assert.throws(() => managedAgyPrimaryWorkerRoute(invalid, "work", true), /exact Gemini/);
+  }
 });
 
 test("managed primary selection consumes only an operator-owned per-profile manifest", async () => {

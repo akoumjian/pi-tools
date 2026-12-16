@@ -119,6 +119,7 @@ export function verifiedPersonalAgyEnvironment(record: WorkerLaunchRecord, sandb
   const intent = "liveTrial" in selection ? selection.liveTrial : undefined;
   if (isEnrolledAgyIntent(intent)) {
     assertManagedAgyPrimaryRoute(record.modelSelection, record.role);
+    if (selection.model !== parseModelSelection(record.modelSelection).model) throw new Error("Enrolled agy model mismatch.");
     if (intent.role !== record.role) throw new Error("Enrolled agy role mismatch.");
   } else if (record.role !== "work") throw new Error("Personal agy trial requires a capable work Sandbox.");
   if (selection.workerId !== record.workerId || selection.runId !== record.runId || sandbox.workerId !== record.workerId || sandbox.runId !== record.runId || Boolean(sandbox.reviewOverlay) !== (record.role === "review") || !hasAttestedManagedPersonalAgyAdapter(sandbox.extensionPaths) || !releaseCapabilities) {

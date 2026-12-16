@@ -1,12 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { AGY_PRIMARY_LEVELS, AGY_PRIMARY_MODEL } from "../_shared/agy-primary-route.js";
+import { AGY_PRIMARY_PROVIDER } from "../_shared/agy-primary-route.js";
 import { prepareIsolatedAgyLaunch } from "./isolated-agy.js";
-import { registerAgyPrimaryModel } from "./primary-model.js";
+import { discoverAgyCatalog, registerAgyPrimaryModel, agyPrimaryProviderConfig, type AgyPrimaryCombination, type AgyPrimaryOptions, type AgyPrimaryProjection } from "./primary-model.js";
 import { startLocalEgress } from "./agy-local-egress.mjs";
 
 export type LocalPrimaryInput = {
@@ -15,13 +15,14 @@ export type LocalPrimaryInput = {
   node: string;
   symlinks: Record<string, string>;
   /** Verified dedicated inputs. In workers these are the provisioned, guest-local paths. */
-  login?: { keyring: string; cliSeed: string };
+  login?: { keyring: string; cliSeed: string; enrolledRoot?: string };
 };
 
 /** One Pi-owned ACP/runtime path; callers supply the already-admitted local inputs. */
 export function registerLocalAgyPrimary(
   api: ExtensionAPI,
   input: () => LocalPrimaryInput,
+  combinations: AgyPrimaryCombination[],
   currentSession?: Pick<ExtensionContext, "cwd" | "sessionManager">
 ) {
   const workspaces = new Map<string, string>();
@@ -29,48 +30,70 @@ export function registerLocalAgyPrimary(
     workspaces.set(ctx.sessionManager.getSessionId(), ctx.cwd);
   });
   api.on("session_shutdown", (_event, ctx) => { workspaces.delete(ctx.sessionManager.getSessionId()); });
-  const primary = registerAgyPrimaryModel(api, {
-    combinations: [{ id: AGY_PRIMARY_MODEL, name: "agy · Gemini 4 Hydrogen", acpModel: AGY_PRIMARY_MODEL,
-      thoughtLevels: AGY_PRIMARY_LEVELS, contextWindow: 65_536, maxTokens: 4096 }],
+  const options: AgyPrimaryOptions = {
+    combinations,
     tools: "active",
     projectSystemPrompt: true,
     startupTimeoutMs: 120_000,
     async launch(sessionId, bridge, projection) {
       const workspace = workspaces.get(sessionId);
       if (!workspace || !projection) throw new Error("The local agy runtime requires an active Pi session and its projected context.");
-      const runtime = input();
-      const egressRoot = runtime.login ? await mkdtemp(path.join(tmpdir(), "pi-agy-egress-")) : undefined;
-      const socket = egressRoot ? path.join(egressRoot, "https.sock") : undefined;
-      let stopEgress: (() => Promise<void>) | undefined;
-      const releaseEgress = async () => {
-        try { await stopEgress?.(); }
-        finally { if (egressRoot) await rm(egressRoot, { recursive: true, force: true }); }
-      };
-      try {
-        if (socket) stopEgress = await startLocalEgress(socket);
-        const isolated = await prepareIsolatedAgyLaunch({
-          config: { bwrapPath: runtime.bwrap, model: AGY_PRIMARY_MODEL, runtimeReadOnlyPaths: ["/usr"], symlinks: runtime.symlinks,
-            ...(runtime.login ? { dedicatedKeyringDir: runtime.login.keyring } : {}) },
-          agyCommand: runtime.agy, agyArgs: ["acp"], piWorkspace: workspace, nodePath: runtime.node,
-          ...(bridge ? { serverName: bridge.mcpServer.name, bridgeToken: bridge.token, bridgeSocket: bridge.socketPath,
-            proxyPath: fileURLToPath(new URL("./mcp-proxy.js", import.meta.url)) } : {}),
-          catalog: [...projection.toolNames], processToken: randomBytes(32).toString("hex"), systemPrompt: projection.systemPrompt,
-          ...(socket && runtime.login ? { localEgress: { socket, cliSeed: runtime.login.cliSeed,
-            adapter: fileURLToPath(new URL("./agy-local-egress.mjs", import.meta.url)) } } : {})
-        });
-        return { command: isolated.command, args: isolated.args, env: isolated.env, cwd: isolated.hostCwd, sessionCwd: isolated.sessionCwd,
-          async cleanup() { try { await releaseEgress(); } finally { await isolated.cleanup(); } } };
-      } catch (error) {
-        await releaseEgress();
-        throw error;
-      }
+      return launchLocal(input(), workspace, projection, bridge);
     }
-  });
+  };
+  const primary = registerAgyPrimaryModel(api, options);
   // Enrollment can register the provider after this session's session_start event.
   if (currentSession) {
     const id = currentSession.sessionManager.getSessionId();
     workspaces.set(id, currentSession.cwd);
     primary.admitSession(id);
   }
-  return primary;
+  return (next: AgyPrimaryCombination[]) => {
+    const config = agyPrimaryProviderConfig({ ...options, combinations: next }, primary);
+    api.registerProvider(AGY_PRIMARY_PROVIDER, config);
+    options.combinations = next;
+  };
+}
+
+export async function discoverLocalAgy(input: LocalPrimaryInput) {
+  const empty = await mkdtemp(path.join(tmpdir(), "pi-catalog-"));
+  try {
+    return await discoverAgyCatalog(await launchLocal(input, empty, { systemPrompt: "List available configuration only.", toolNames: [] }));
+  } finally { await rm(empty, { recursive: true, force: true }); }
+}
+
+async function launchLocal(runtime: LocalPrimaryInput, workspace: string, projection: AgyPrimaryProjection,
+  bridge?: Parameters<AgyPrimaryOptions["launch"]>[1]) {
+  const egressRoot = runtime.login ? await mkdtemp(path.join(tmpdir(), "pi-agy-egress-")) : undefined;
+  const socket = egressRoot ? path.join(egressRoot, "https.sock") : undefined;
+  let stopEgress: (() => Promise<void>) | undefined;
+  const releaseEgress = async () => {
+    try { await stopEgress?.(); }
+    finally { if (egressRoot) await rm(egressRoot, { recursive: true, force: true }); }
+  };
+  try {
+    if (socket) stopEgress = await startLocalEgress(socket);
+    // Only the packaged connector file crosses the boundary, never its installation directory.
+    let proxyPath = fileURLToPath(new URL("./mcp-proxy.js", import.meta.url));
+    if (bridge && egressRoot) {
+      const staged = path.join(egressRoot, "mcp-proxy.js");
+      await copyFile(proxyPath, staged);
+      proxyPath = staged;
+    }
+    const isolated = await prepareIsolatedAgyLaunch({
+      config: { bwrapPath: runtime.bwrap, runtimeReadOnlyPaths: ["/usr"], symlinks: runtime.symlinks,
+        ...(runtime.login ? { dedicatedKeyringDir: runtime.login.keyring } : {}) },
+      agyCommand: runtime.agy, agyArgs: ["acp"], piWorkspace: workspace, nodePath: runtime.node,
+      ...(bridge ? { serverName: bridge.mcpServer.name, bridgeToken: bridge.token, bridgeSocket: bridge.socketPath,
+        proxyPath } : {}),
+      catalog: [...projection.toolNames], processToken: randomBytes(32).toString("hex"), systemPrompt: projection.systemPrompt,
+      ...(socket && runtime.login ? { localEgress: { socket, cliSeed: runtime.login.cliSeed, enrolledRoot: runtime.login.enrolledRoot,
+        adapter: fileURLToPath(new URL("./agy-local-egress.mjs", import.meta.url)) } } : {})
+    });
+    return { command: isolated.command, args: isolated.args, env: isolated.env, cwd: isolated.hostCwd, sessionCwd: isolated.sessionCwd,
+      async cleanup() { try { await releaseEgress(); } finally { await isolated.cleanup(); } } };
+  } catch (error) {
+    await releaseEgress();
+    throw error;
+  }
 }
