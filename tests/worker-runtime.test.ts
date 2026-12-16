@@ -14,14 +14,31 @@ import type { ExtensionAPI, ExtensionToolContext, ToolDefinition } from "@earend
 import workerRuntimeExtension, { executeWorkerBeadsHostRequest, executeWorkerResultHostRequest, readWorkerRuntimeResult } from "../extensions/worker/runtime.js";
 import { acpDelegateActivityStatus, beginAcpDelegateActivity } from "../extensions/_shared/acp-delegate-activity.js";
 import { buildWorkerRpcArgs, managedAgyPrimaryWorkerRoute, type WorkerHostConfig } from "../extensions/worker/runner.js";
-import { readAgyPrimarySandboxSelection } from "../extensions/worker/agy-primary-settings.js";
+import { readAgyLoginConfig } from "../extensions/worker/agy-primary-settings.js";
 
-test("managed primary route is exact, work-only, and requires provisioned auth without changing other routes", () => {
+import { independentWorkerCandidates, normalizeWorkerSettings, preferredWorkerModel } from "../extensions/worker/settings.js";
+
+test("review provider exclusion precedes special routing and cannot redirect retained selections", () => {
+  const agy = "agy/gemini-4-hydrogen:high";
+  const codex = "openai-codex/gpt-5.6-sol:xhigh";
+  const opus = "anthropic/claude-opus-5-5:xhigh";
+  const review = [agy, opus, codex];
+  const settings = normalizeWorkerSettings({ modelPreferences: { work: [codex, agy], review, integration: [opus, agy] } }, "test");
+  const candidates = preferredWorkerModel("review", undefined, settings);
+  assert.deepEqual(independentWorkerCandidates(candidates, "agy"), [opus, codex]);
+  assert.deepEqual(independentWorkerCandidates(candidates, "anthropic"), [agy, codex]);
+  assert.deepEqual(independentWorkerCandidates(candidates, "openai-codex"), [agy, opus]);
+  assert.deepEqual(independentWorkerCandidates(preferredWorkerModel("review", agy, settings), "agy"), []);
+  assert.deepEqual(independentWorkerCandidates(candidates), review);
+});
+
+test("managed primary route is exact for all roles, and requires provisioned auth without changing other routes", () => {
   const selected = "agy/gemini-4-hydrogen:high";
   assert.equal(managedAgyPrimaryWorkerRoute("other/model:off", "work", false), undefined);
   assert.equal(managedAgyPrimaryWorkerRoute(selected, "work", true), selected);
   assert.throws(() => managedAgyPrimaryWorkerRoute(selected, "work", false), /explicitly selected/);
-  assert.throws(() => managedAgyPrimaryWorkerRoute(selected, "review", true), /work-role/);
+  assert.equal(managedAgyPrimaryWorkerRoute(selected, "review", true), selected);
+  assert.equal(managedAgyPrimaryWorkerRoute(selected, "integration", true), selected);
   assert.throws(() => managedAgyPrimaryWorkerRoute("agy/gemini-4-hydrogen:off", "work", true), /exact Hydrogen/);
   assert.throws(() => managedAgyPrimaryWorkerRoute("agy/gemini-4-neon:high", "work", true), /exact Hydrogen/);
 });
@@ -29,22 +46,21 @@ test("managed primary route is exact, work-only, and requires provisioned auth w
 test("managed primary selection consumes only an operator-owned per-profile manifest", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "agy-operator-fixture-"));
   try {
-    const identity = { workerId: "worker_fixture", runId: "run_fixture", modelSelection: "agy/gemini-4-hydrogen:xhigh", role: "work" };
-    const file = path.join(root, "agy-sandbox.json");
-    assert.throws(() => readAgyPrimarySandboxSelection(root, identity), /operator-owned/);
-    const input = { version: 1, credentialSource: { path: "/synthetic/profile" }, readFixture: { path: "/synthetic/read", files: {} } };
-    await writeFile(file, JSON.stringify(input), { mode: 0o644 });
+    const file = path.join(root, "agy-primary.json");
+    assert.equal(readAgyLoginConfig(file), undefined);
+    const input = { version: 1, agy: "/usr/local/bin/agy", credentialSource: "/synthetic/agy-login.abc123" };
+    await writeFile(file, JSON.stringify(input));
     await chmod(file, 0o644);
-    assert.throws(() => readAgyPrimarySandboxSelection(root, identity), /owner-only/);
+    assert.throws(() => readAgyLoginConfig(file), /owner-only/);
     await chmod(file, 0o600);
-    const admitted = readAgyPrimarySandboxSelection(root, identity);
-    assert.deepEqual([admitted.workerId, admitted.runId, admitted.credentialSource], [identity.workerId, identity.runId, input.credentialSource]);
-    assert.throws(() => readAgyPrimarySandboxSelection(root, { ...identity, role: "review" }), /work-role/);
+    assert.deepEqual(readAgyLoginConfig(file), input);
+    await writeFile(file, JSON.stringify({ ...input, readFixture: {} }));
+    assert.throws(() => readAgyLoginConfig(file), /version 1/);
     const moved = path.join(root, "separate.json");
     await rm(file);
     await writeFile(moved, JSON.stringify(input), { mode: 0o600 });
     await symlink(moved, file);
-    assert.throws(() => readAgyPrimarySandboxSelection(root, identity), /ELOOP/);
+    assert.throws(() => readAgyLoginConfig(file), /ELOOP/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 import acpAgentExtension, { runAcpDelegate } from "../extensions/acp-agent/index.js";

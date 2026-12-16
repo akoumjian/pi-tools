@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { Text, stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { defineTool, getAgentDir, type AgentToolResult, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { readAgyPrimarySandboxSelection } from "./agy-primary-settings.js";
+import { workerAgyLogin } from "./agy-primary-settings.js";
 import { AGY_PRIMARY_PROVIDER, assertManagedAgyPrimaryRoute } from "../_shared/agy-primary-route.js";
 import { resolveExtensionModel, assertChildAgentRouteAllowed, parseModelThinkingPair } from "../_shared/model-spec.js";
 import { throwIfAborted } from "../_shared/cancellation.js";
@@ -33,13 +33,13 @@ import {
 } from "./registry.js";
 import { readWorkerRuntimeResult } from "./runtime.js";
 
-import { preferredWorkerModel } from "./settings.js";
+import { preferredWorkerModel, independentWorkerCandidates } from "./settings.js";
 import { CURRENT_WORKER_STORAGE_LAYOUT, createWorkerId, createWorkerRunId, defaultWorkerRoots, provisionWorkerPaths, storedWorkerPaths, workerHostJobRoot, workerPaths, workerPreparedRoot, type WorkerPaths, type WorkerRoots } from "./identity.js";
 import { createWorkerSession, forkWorkerSession, readWorkerSessionHeader, readWorkerSessionRange, readWorkerSessionText, verifyWorkerSession } from "./session.js";
 import { launchWorkerHost, managedAgyPrimaryWorkerRoute, readWorkerHostProcess, readWorkerHostSettlement, resolveExecutable, resolveWorkerBeadsRouteAsync, WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS, type ResolveWorkerBeadsRouteOptions, type WorkerBeadsRoute, type WorkerLaunchRecord } from "./runner.js";
 import { renderWorkerRuntimePrompt } from "./prompts.js";
 import { contextInputs, inputMounts, validateAdditionalInputs, type RetainedInput } from "./inputs.js";
-import { admitManagedPersonalAgyRun, assertManagedPersonalAgyRelease, assertManagedPersonalAgyRunBinding, isLiveRuntime, managedPersonalAgyCacheBoundary, managedPersonalAgyGuestSelection, managedPersonalAgyMounts, provisionManagedPersonalAgyAsync, type ManagedPersonalAgyAnyRunRuntime, type ManagedPersonalAgySelector } from "./agy-personal.js";
+import { admitEnrolledAgyRun, admitManagedPersonalAgyRun, assertManagedPersonalAgyRelease, assertManagedPersonalAgyRunBinding, isLiveRuntime, managedPersonalAgyCacheBoundary, managedPersonalAgyGuestSelection, managedPersonalAgyMounts, provisionManagedPersonalAgyAsync, type ManagedPersonalAgyAnyRunRuntime, type ManagedPersonalAgySelector } from "./agy-personal.js";
 import { inspectInterruptedGitState, inventoryWorkerRepositories, snapshotWorkerRepositories, type RepositorySnapshot } from "./inventory.js";
 import { countSessionLines, openWorkerSessionViewer, sanitizeViewText, type WorkerSessionViewTarget } from "./view.js";
 import { canonicalPathWithin, canonicalRepository, trustedGit } from "./trusted-git.js";
@@ -592,10 +592,18 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     const primary = input.modelSelection.startsWith(`${AGY_PRIMARY_PROVIDER}/`);
     if (primary) assertManagedAgyPrimaryRoute(input.modelSelection, input.role);
     const identity = { workerId: input.workerId, runId, role: input.role };
-    const personalSelection = overrides.selectManagedPersonalAgy?.(identity) ?? (primary
-      ? readAgyPrimarySandboxSelection(getAgentDir(), { ...identity, modelSelection: input.modelSelection })
-      : undefined);
-    const personalAgy = personalSelection === undefined ? undefined : admitManagedPersonalAgyRun({ selection: personalSelection, workerId: input.workerId, runId, role: input.role, snapshotDirectory: path.join(runInputDirectory(input.paths, runId), "agy-personal"), workspaceRoot: input.paths.workspaceRoot, runtimeRoot, codeRoot });
+    const trial = overrides.selectManagedPersonalAgy?.(identity);
+    const roots = { workspaceRoot: input.paths.workspaceRoot, runtimeRoot, codeRoot };
+    let personalAgy: ManagedPersonalAgyAnyRunRuntime | undefined;
+    if (trial) {
+      personalAgy = admitManagedPersonalAgyRun({ ...identity, ...roots, selection: trial,
+        snapshotDirectory: path.join(runInputDirectory(input.paths, runId), "agy-personal") });
+    } else if (primary) {
+      const agentDir = getAgentDir();
+      const source = workerAgyLogin(agentDir);
+      if (!source) throw new Error("Missing agy worker login. Run /agy:login in Pi.");
+      personalAgy = admitEnrolledAgyRun({ ...identity, ...roots, agentDir, source });
+    }
     managedAgyPrimaryWorkerRoute(input.modelSelection, input.role, personalAgy !== undefined);
     const mounts: WorkerSandboxMount[] = [...input.mounts, ...(personalAgy ? managedPersonalAgyMounts(personalAgy) : [])];
     if (mounts.some((mount) => { const source=path.resolve(mount.source); return source===hostRoot||source.startsWith(`${hostRoot}${path.sep}`); })) throw new Error("Worker Sandbox mounts cannot expose host-only supervision state.");
@@ -1709,11 +1717,19 @@ function reviewedRunProvider(run: WorkerRunRecord): string { if (!run.modelSelec
 function roleInstructionsFor(role: WorkerRole): string { return workerRoleInstructions(role).text; }
 function resolveModel(role: WorkerRole, explicit: string | undefined, context: ExtensionContext, excludedProvider?: string): string {
   const errors: string[] = [];
-  for (const requested of preferredWorkerModel(role, explicit)) {
+  const candidates = independentWorkerCandidates(preferredWorkerModel(role, explicit), excludedProvider);
+  if (!candidates.length && explicit !== undefined && excludedProvider) {
+    throw new Error(`Selection ${explicit} is not independent from the subject provider ${excludedProvider}.`);
+  }
+  for (const requested of candidates) {
     try {
       if (requested.startsWith(`${AGY_PRIMARY_PROVIDER}/`)) {
-        // Sandbox eligibility comes from its own operator selection, not a host Pi login.
         assertManagedAgyPrimaryRoute(requested, role);
+        // An automatic preference is never consent to use a separate test account.
+        if (explicit === undefined && !workerAgyLogin(getAgentDir())) {
+          errors.push("No dedicated /agy:login enrollment for this worker.");
+          continue;
+        }
         return requested;
       }
       const parsed = parseModelThinkingPair(requested);

@@ -1,3 +1,4 @@
+import { isEnrolledAgyIntent } from "../_shared/agy-personal-contract.js";
 import { createHash } from "node:crypto";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
 import path from "node:path";
@@ -78,7 +79,10 @@ export function resolveManagedPersonalAgyActivation(options: {
   if (process.platform !== "linux" || uid === undefined) throw new Error("Personal agy mode requires the Linux managed worker guest.");
   const selection = parseManagedPersonalAgyGuestSelection(raw);
   if (env.PI_WORKER_HOST_RPC !== "1" || env.PI_WORKER_ID !== selection.workerId || env.PI_WORKER_RUN_ID !== selection.runId) throw new Error("Personal agy selection does not match this exact managed worker run.");
-  if (env.PI_WORKER_ROLE !== "work") throw new Error("Personal agy mode is only available to work workers.");
+  if ("liveTrial" in selection && isEnrolledAgyIntent(selection.liveTrial)) {
+    if (env.PI_WORKER_ROLE !== selection.liveTrial.role) throw new Error("Enrolled agy role mismatch.");
+    assertManagedAgyPrimaryRoute(env[MANAGED_AGY_PRIMARY_ROUTE_ENV] ?? "", env.PI_WORKER_ROLE);
+  } else if (env.PI_WORKER_ROLE !== "work") throw new Error("Personal agy mode is only available to work workers.");
   let provenance: unknown;
   try { provenance = JSON.parse(env.PI_WORKER_RUNTIME_PROVENANCE ?? ""); }
   catch { throw new Error("Personal agy mode requires valid managed-worker runtime provenance."); }
@@ -183,16 +187,24 @@ export function guardNestedCall(
 export function registerManagedAgyPrimary(api: ExtensionAPI, route: string, activation: ManagedPersonalAgyActivation | undefined): void {
   assertManagedAgyPrimaryRoute(route, process.env.PI_WORKER_ROLE ?? "");
   if (!activation) throw new Error("agy primary requires its attested and provisioned managed login selection.");
-  // Trial admission intentionally exposes only the admitted scratch files and the ordinary typed result tool.
-  const allowed = new Set(["read_many", "worker_result_submit"]);
-  api.on("session_start", () => api.setActiveTools(api.getActiveTools().filter(name => allowed.has(name))));
-  api.on("tool_call", (event, ctx) => {
-    if (!isAgyPrimaryModel(ctx.model)) return { block: true, reason: "This Sandbox was admitted for agy primary only." };
-    if (event.toolName === "worker_result_submit" && event.parentToolCallId === undefined) return;
-    if (event.toolName !== "read_many" || event.parentToolCallId !== undefined) return { block: true, reason: "The agy trial permits only direct fixture reads and typed result submission." };
-    const callId = event.toolCallId;
-    return guardNestedCall({ ...event, parentToolCallId: callId }, ctx, new Set([callId]), activation.readFiles);
-  });
+  const enrolled = "liveTrial" in activation.selection && isEnrolledAgyIntent(activation.selection.liveTrial);
+  if (enrolled) {
+    // The normal role extension owns its tool catalog and approval policy.
+    api.on("tool_call", (_event, ctx) => {
+      if (!isAgyPrimaryModel(ctx.model)) return { block: true, reason: "This Sandbox was admitted for agy primary only." };
+    });
+  } else {
+    // Trial admission intentionally exposes only the admitted scratch files and the ordinary typed result tool.
+    const allowed = new Set(["read_many", "worker_result_submit"]);
+    api.on("session_start", () => api.setActiveTools(api.getActiveTools().filter(name => allowed.has(name))));
+    api.on("tool_call", (event, ctx) => {
+      if (!isAgyPrimaryModel(ctx.model)) return { block: true, reason: "This Sandbox was admitted for agy primary only." };
+      if (event.toolName === "worker_result_submit" && event.parentToolCallId === undefined) return;
+      if (event.toolName !== "read_many" || event.parentToolCallId !== undefined) return { block: true, reason: "The agy trial permits only direct fixture reads and typed result submission." };
+      const callId = event.toolCallId;
+      return guardNestedCall({ ...event, parentToolCallId: callId }, ctx, new Set([callId]), activation.readFiles);
+    });
+  }
   registerLocalAgyPrimary(api, () => {
     const processConfig = activation.processConfig();
     const isolated = processConfig.isolatedAgy;

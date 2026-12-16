@@ -1,3 +1,4 @@
+import { readAgyLoginConfig } from "../worker/agy-primary-settings.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -102,17 +103,8 @@ async function runStockEnrollment(ctx: ExtensionCommandContext, agentDir: string
 }
 
 function registerSealedHostProvider(api: ExtensionAPI, configPath: string, currentSession?: Pick<ExtensionContext, "cwd" | "sessionManager">): boolean {
-  const file = lstatSync(configPath, { throwIfNoEntry: false });
-  if (!file) return false;
-  if (process.platform !== "linux" || !file.isFile() || file.uid !== process.getuid?.() || file.nlink !== 1 ||
-      (file.mode & 0o077) !== 0 || file.size > 8192) throw new Error("agy-primary.json must be an owner-only ordinary file on Linux.");
-  const config = JSON.parse(readFileSync(configPath, "utf8"));
-  if (config?.version !== 1 || typeof config.agy !== "string" || !path.isAbsolute(config.agy) ||
-      typeof config.credentialSource !== "string" || !path.isAbsolute(config.credentialSource) ||
-      (config.bwrap !== undefined && (typeof config.bwrap !== "string" || !path.isAbsolute(config.bwrap))) ||
-      Object.keys(config).some(key => !["version", "agy", "credentialSource", "bwrap"].includes(key))) {
-    throw new Error("agy-primary.json needs version 1 and exact absolute agy and dedicated credentialSource paths.");
-  }
+  const config = readAgyLoginConfig(configPath);
+  if (!config) return false;
   const agy = realpathSync(config.agy);
   const before = verifyStockAgy(agy);
   const bwrap = realpathSync(config.bwrap ?? "/usr/bin/bwrap");

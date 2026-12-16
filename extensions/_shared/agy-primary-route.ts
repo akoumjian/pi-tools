@@ -12,7 +12,7 @@ export const MANAGED_AGY_PRIMARY_ROUTE_ENV = "PI_WORKER_AGY_PRIMARY_ROUTE";
 
 export function assertManagedAgyPrimaryRoute(selection: string, role: string): void {
   const prefix = `${AGY_PRIMARY_PROVIDER}/${AGY_PRIMARY_MODEL}:`;
-  if (role !== "work" || !selection.startsWith(prefix) || !Object.hasOwn(AGY_PRIMARY_LEVELS, selection.slice(prefix.length))) {
-    throw new Error("agy primary requires an exact Hydrogen thinking level and a work-role Sandbox.");
+  if (!["work", "review", "integration"].includes(role) || !selection.startsWith(prefix) || !Object.hasOwn(AGY_PRIMARY_LEVELS, selection.slice(prefix.length))) {
+    throw new Error("agy primary requires an exact Hydrogen thinking level and a supported worker role.");
   }
 }

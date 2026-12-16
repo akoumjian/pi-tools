@@ -1,3 +1,5 @@
+import { workerAgyLogin } from "../extensions/worker/agy-primary-settings.js";
+import { verifiedPersonalAgyEnvironment, type WorkerLaunchRecord } from "../extensions/worker/runner.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -9,7 +11,7 @@ import { resolveManagedPersonalAgyActivation, type ManagedPersonalAgyLayout } fr
 import { MANAGED_PERSONAL_AGY_ADAPTER_PATH as ADAPTER, MANAGED_PERSONAL_AGY_ENV, parseAgyReleaseCapability, parseManagedPersonalAgyGuestSelection } from "../extensions/_shared/agy-personal-contract.js";
 import {
   MANAGED_PERSONAL_AGY_LIVE_PROVISION_SCRIPT,
-  admitManagedPersonalAgyRun,
+  admitManagedPersonalAgyRun, admitEnrolledAgyRun,
   assertManagedPersonalAgyRunBinding,
   inspectManagedPersonalAgyLiveSource,
   isLiveRuntime,
@@ -418,5 +420,86 @@ test("an actual same-filesystem bind mountpoint below the source is refused by h
   } finally {
     for (const dir of ["keyring", "read"]) try { chmodSync(path.join(l.root, "var-lib", "pi-agy-personal", dir), 0o700); } catch {}
     removeTree(l.root);
+  }
+});
+
+
+test("one Pi enrollment supplies only its sealed source to the exact selected role", () => {
+  const l = layout();
+  try {
+    const agentDir = path.join(l.home, ".pi", "agent");
+    mkdirSync(agentDir, { recursive: true });
+    assert.equal(workerAgyLogin(agentDir), undefined);
+    const credentialSource = path.join(agentDir, "agy-login.abc123");
+    renameSync(l.source, credentialSource);
+    const profile = path.join(agentDir, "agy-primary.json");
+    const config = { version: 1, agy: "/usr/local/bin/agy", credentialSource };
+    writeFileSync(profile, JSON.stringify(config), { mode: 0o600 });
+    const source = workerAgyLogin(agentDir);
+    assert.ok(source);
+    for (const role of ["work", "review", "integration"] as const) {
+      const runtime = admitEnrolledAgyRun({ role, workerId: WORKER_ID, runId: RUN_ID, source, agentDir,
+        workspaceRoot: l.workspace, runtimeRoot: l.runtime, codeRoot: l.code });
+      const sandbox = capableReference(runtime);
+      assert.deepEqual(sandbox.mounts, [{ source: credentialSource, readOnly: true }]);
+      if (role === "review") sandbox.reviewOverlay = { setupEvidenceSha256: "a".repeat(64) };
+      assertManagedPersonalAgyRunBinding(sandbox, runtime);
+      assert.throws(() => assertManagedPersonalAgyRunBinding({ ...sandbox, reviewOverlay: role === "review" ? undefined : {} }, runtime));
+      const generation = randomUUID();
+      const provision = managedPersonalAgyLiveProvisionConfig(runtime, sandbox.capabilities.agy, generation);
+      assert.equal(provision.uid, role === "review" ? 0 : 1000);
+      const personalAgy = managedPersonalAgyGuestSelection({ ...runtime, provisionGeneration: generation, provisionEvidenceSha256: "9".repeat(64) });
+      assert.deepEqual(personalAgy.readFiles, []);
+      const record = { role, personalAgy, workerId: WORKER_ID, runId: RUN_ID, modelSelection: "agy/gemini-4-hydrogen:high" } as WorkerLaunchRecord;
+      const env = verifiedPersonalAgyEnvironment(record, sandbox);
+      assert.equal(env.includes(l.canary) || env.includes(credentialSource), false);
+      assert.throws(() => verifiedPersonalAgyEnvironment({ ...record, role: role === "work" ? "integration" : "work" }, sandbox));
+      assert.throws(() => verifiedPersonalAgyEnvironment({ ...record, modelSelection: "other/model:high" }, sandbox));
+    }
+    chmodSync(profile, 0o644);
+    assert.throws(() => workerAgyLogin(agentDir), /owner-only/);
+    chmodSync(profile, 0o600);
+    writeFileSync(profile, JSON.stringify({ ...config, credentialSource: agentDir }));
+    assert.throws(() => workerAgyLogin(agentDir), /dedicated/);
+  } finally { removeTree(l.root); }
+});
+
+
+test("enrolled role provision and activation require only the read-only login mount", { skip: sandboxSkip }, () => {
+  for (const role of ["work", "integration", "review"] as const) {
+    const l = layout();
+    try {
+      const agentDir = path.dirname(l.source);
+      const root = path.join(agentDir, "agy-login.abc123");
+      renameSync(l.source, root);
+      const source = inspectManagedPersonalAgyLiveSource(root);
+      const runtime = admitEnrolledAgyRun({ role, workerId: WORKER_ID, runId: RUN_ID, source, agentDir,
+        workspaceRoot: l.workspace, runtimeRoot: l.runtime, codeRoot: l.code });
+      const bin = path.join(l.root, "opt-bin"); mkdirSync(bin, { mode: 0o755 });
+      const agyPath = path.join(bin, "agy"); writeFileSync(agyPath, "#!/bin/sh\necho fake agy 1.5.25\n", { mode: 0o755 }); chmodSync(agyPath, 0o755);
+      const agySha256 = sha256(readFileSync(agyPath));
+      const guestRoot = path.join(l.root, "var-lib", "pi-agy-personal"); mkdirSync(path.dirname(guestRoot), { mode: 0o755 });
+      const capabilityFiles = writePackagingCapabilityFiles(path.join(l.root, "opt-pi-worker", "capabilities"));
+      const capability = parseAgyReleaseCapability(packagingReleaseCapability(), "test");
+      const uid = process.getuid!(); const gid = process.getgid!();
+      const options = { guestRoot, agyPath, agySha256, uid, gid, programs: [process.execPath], requireRoot: false, capabilityFiles };
+      const run = (mount: "ro" | "rw" | "none", generation: string, config: Record<string, unknown> = managedPersonalAgyLiveProvisionConfig(runtime, capability, generation, options)) => spawnSync(BWRAP, [
+        "--unshare-user", "--unshare-pid", "--die-with-parent", "--dev-bind", "/", "/",
+        ...(mount === "ro" ? ["--ro-bind", source.root, source.root] : mount === "rw" ? ["--bind", source.root, source.root] : []),
+        "--proc", "/proc", "--", process.execPath, "-e", MANAGED_PERSONAL_AGY_LIVE_PROVISION_SCRIPT, JSON.stringify(config)
+      ], { encoding: "utf8", timeout: 30_000 });
+      const generation = randomUUID();
+      const result = run("ro", generation);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, expectedManagedPersonalAgyLiveProvisionOutput(runtime, generation, agySha256));
+      const selection = managedPersonalAgyGuestSelection({ ...runtime, provisionGeneration: generation, provisionEvidenceSha256: "9".repeat(64) });
+      const env = { PI_WORKER_HOST_RPC: "1", PI_WORKER_ID: WORKER_ID, PI_WORKER_RUN_ID: RUN_ID, PI_WORKER_ROLE: role, PI_WORKER_AGY_PRIMARY_ROUTE: "agy/gemini-4-hydrogen:high", PI_WORKER_RUNTIME_PROVENANCE: JSON.stringify({ extensionPaths: ["/opt/pi-tools/extensions/worker/runtime.ts", ADAPTER], capabilities: { agy: packagingReleaseCapability() } }), [MANAGED_PERSONAL_AGY_ENV]: JSON.stringify(selection) };
+      const adapterLayout: ManagedPersonalAgyLayout = { agyPath, agySha256, guestRoot, bwrapPath: process.execPath, programs: [process.execPath], requireRootOwned: false, capabilityFiles };
+      const activate = (overrides: Record<string, string> = {}) => resolveManagedPersonalAgyActivation({ env: { ...env, ...overrides }, modulePath: ADAPTER, layout: adapterLayout, uid });
+      assert.equal(activate()?.readFiles.size, 0);
+      assert.throws(() => activate({ PI_WORKER_ROLE: role === "work" ? "review" : "work" }), /role mismatch/);
+      assert.throws(() => activate({ PI_WORKER_AGY_PRIMARY_ROUTE: "" }), /exact Hydrogen/);
+      reverifyManagedPersonalAgyLiveSource(runtime);
+    } finally { removeTree(l.root); }
   }
 });

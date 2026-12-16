@@ -14,7 +14,7 @@ import {
   MANAGED_PERSONAL_AGY_GUEST_ROOT,
   MANAGED_PERSONAL_AGY_GUEST_UID,
   MANAGED_PERSONAL_AGY_LIMITS,
-  MANAGED_PERSONAL_AGY_LIVE_INTENT,
+  MANAGED_PERSONAL_AGY_LIVE_INTENT, isEnrolledAgyIntent, type EnrolledAgyIntent,
   MANAGED_PERSONAL_AGY_LIVE_LIMITS,
   MANAGED_PERSONAL_AGY_LIVE_MODE,
   MANAGED_PERSONAL_AGY_MODE,
@@ -286,9 +286,9 @@ export type ManagedPersonalAgyLiveRunRuntime = {
   mode: typeof MANAGED_PERSONAL_AGY_LIVE_MODE;
   workerId: string;
   runId: string;
-  liveTrial: { account: "dedicated-test-account"; egress: "sandbox-guest-network" };
+  liveTrial: typeof MANAGED_PERSONAL_AGY_LIVE_INTENT | EnrolledAgyIntent;
   source: ManagedPersonalAgyLiveSource;
-  readSnapshot: string;
+  readSnapshot?: string;
   readFiles: ManagedPersonalAgyFixtureFiles;
   readFixtureSha256: string;
   provisionGeneration?: string;
@@ -308,12 +308,33 @@ export function admitManagedPersonalAgyRun(input: Parameters<typeof admitManaged
 
 /** Read-only Sandbox mounts for an admitted run: the synthetic snapshot, plus the credential source for a live trial. */
 export function managedPersonalAgyMounts(runtime: ManagedPersonalAgyAnyRunRuntime): Array<{ source: string; readOnly: true }> {
-  return isLiveRuntime(runtime) ? [{ source: runtime.readSnapshot, readOnly: true }, { source: runtime.source.root, readOnly: true }] : [{ source: runtime.snapshot, readOnly: true }];
+  if (!isLiveRuntime(runtime)) return [{ source: runtime.snapshot, readOnly: true }];
+  assertManagedPersonalAgyLiveRunRuntime(runtime);
+  const sources = runtime.readSnapshot ? [runtime.readSnapshot, runtime.source.root] : [runtime.source.root];
+  return sources.map(source => ({ source, readOnly: true }));
 }
 
 /** Cache-boundary input. The synthetic value is unchanged; a live trial binds its mode, read fixture, and source metadata. */
 export function managedPersonalAgyCacheBoundary(runtime: ManagedPersonalAgyAnyRunRuntime): string {
-  return isLiveRuntime(runtime) ? sha256(Buffer.from(JSON.stringify([runtime.mode, runtime.readFixtureSha256, runtime.source.manifestSha256]))) : runtime.fixtureSha256;
+  return isLiveRuntime(runtime) ? sha256(Buffer.from(JSON.stringify([runtime.mode, runtime.liveTrial, runtime.readFixtureSha256, runtime.source.manifestSha256, runtime.source.identitySha256]))) : runtime.fixtureSha256;
+}
+
+/** Only the enrollment helper's direct child is eligible, never a caller-selected ancestor or sibling. */
+export function admitEnrolledAgyRun(input: {
+  agentDir: string; source: ManagedPersonalAgyLiveSource; role: WorkerRole; workerId: string; runId: string;
+  workspaceRoot: string; runtimeRoot: string; codeRoot: string;
+}): ManagedPersonalAgyLiveRunRuntime {
+  const { source, role, workerId, runId } = input;
+  if (path.dirname(source.root) !== realpathSync(input.agentDir) || !/^agy-login\.[a-zA-Z0-9]{6}$/.test(path.basename(source.root))) {
+    throw new Error("Worker agy requires a dedicated /agy:login enrollment.");
+  }
+  for (const root of [input.workspaceRoot, input.runtimeRoot, input.codeRoot]) {
+    const blocked = canonicalOrResolved(root);
+    if (blocked === source.root || within(blocked, source.root) || within(source.root, blocked)) throw new Error("Worker agy enrollment overlaps a worker root.");
+  }
+  return { version: 1, mode: MANAGED_PERSONAL_AGY_LIVE_MODE, workerId, runId, source,
+    liveTrial: { account: "pi-login", egress: "sandbox-guest-network", role },
+    readFiles: {}, readFixtureSha256: sha256(Buffer.from(managedPersonalAgyFixtureDigest({}))) };
 }
 
 export function admitManagedPersonalAgyLiveTrial(input: {
@@ -461,10 +482,13 @@ export function reverifyManagedPersonalAgyLiveSource(runtime: ManagedPersonalAgy
 export function assertManagedPersonalAgyLiveRunRuntime(runtime: ManagedPersonalAgyLiveRunRuntime): void {
   const source = isRecord(runtime) ? runtime.source : undefined;
   if (!isRecord(runtime) || runtime.version !== 1 || runtime.mode !== MANAGED_PERSONAL_AGY_LIVE_MODE || typeof runtime.workerId !== "string" || typeof runtime.runId !== "string" ||
-    JSON.stringify(runtime.liveTrial) !== JSON.stringify(MANAGED_PERSONAL_AGY_LIVE_INTENT) || typeof runtime.readSnapshot !== "string" || !path.isAbsolute(runtime.readSnapshot) ||
+    (!isEnrolledAgyIntent(runtime.liveTrial) && (JSON.stringify(runtime.liveTrial) !== JSON.stringify(MANAGED_PERSONAL_AGY_LIVE_INTENT) ||
+      typeof runtime.readSnapshot !== "string" || !path.isAbsolute(runtime.readSnapshot))) ||
     !isRecord(source) || typeof source.root !== "string" || !path.isAbsolute(source.root) || !Array.isArray(source.entries) || !SHA256.test(String(source.manifestSha256)) || !SHA256.test(String(source.identitySha256)) ||
     managedPersonalAgyLiveSourceDigest(source.entries) !== source.manifestSha256 || typeof runtime.readFixtureSha256 !== "string") throw new Error("Invalid personal agy live-trial admission.");
-  const readFiles = validateManagedPersonalAgyReadFixtureFiles(runtime.readFiles);
+  const enrolled = isEnrolledAgyIntent(runtime.liveTrial);
+  if (enrolled && (runtime.readSnapshot !== undefined || !isRecord(runtime.readFiles) || Object.keys(runtime.readFiles).length)) throw new Error("Enrolled agy cannot mount trial inputs.");
+  const readFiles = enrolled ? {} : validateManagedPersonalAgyReadFixtureFiles(runtime.readFiles);
   if (sha256(Buffer.from(managedPersonalAgyFixtureDigest(readFiles))) !== runtime.readFixtureSha256) throw new Error("Personal agy live-trial read fixture digest mismatch.");
 }
 
@@ -473,8 +497,9 @@ export function assertManagedPersonalAgyLiveBinding(reference: WorkerSandboxRefe
   assertManagedPersonalAgyLiveRunRuntime(runtime);
   if (reference.workerId !== runtime.workerId || reference.runId !== runtime.runId) throw new Error("Personal agy admission does not belong to this exact Sandbox run.");
   const capability = assertManagedPersonalAgyRelease(reference);
-  if (reference.reviewOverlay) throw new Error("Personal agy mode is refused for review Sandboxes.");
-  for (const source of [runtime.readSnapshot, runtime.source.root]) {
+  const review = isEnrolledAgyIntent(runtime.liveTrial) && runtime.liveTrial.role === "review";
+  if (Boolean(reference.reviewOverlay) !== review) throw new Error("Personal agy admission mismatch for review Sandboxes.");
+  for (const { source } of managedPersonalAgyMounts(runtime)) {
     if (reference.mounts.filter((mount) => mount.source === source).length !== 1 || !reference.mounts.some((mount) => mount.source === source && mount.readOnly === true)) {
       throw new Error("Personal agy live-trial inputs are not bound exactly once and read-only into this Sandbox.");
     }
@@ -527,9 +552,10 @@ export const MANAGED_PERSONAL_AGY_LIVE_PROVISION_SCRIPT = [
 export function managedPersonalAgyLiveProvisionConfig(runtime: ManagedPersonalAgyLiveRunRuntime, capability: AgyReleaseCapability, generation: string, options: {
   guestRoot?: string; agyPath?: string; agySha256?: string; uid?: number; gid?: number; programs?: readonly string[]; requireRoot?: boolean; capabilityFiles?: typeof MANAGED_PERSONAL_AGY_CAPABILITY_FILES; mountinfo?: string;
 } = {}): Record<string, unknown> {
+  const guestUid = isEnrolledAgyIntent(runtime.liveTrial) && runtime.liveTrial.role === "review" ? 0 : MANAGED_PERSONAL_AGY_GUEST_UID;
   return {
     source: runtime.source.root, readSnapshot: runtime.readSnapshot, root: options.guestRoot ?? MANAGED_PERSONAL_AGY_GUEST_ROOT, agy: options.agyPath ?? MANAGED_PERSONAL_AGY_EXECUTABLE,
-    agySha: options.agySha256 ?? MANAGED_PERSONAL_AGY_SHA256, uid: options.uid ?? MANAGED_PERSONAL_AGY_GUEST_UID, gid: options.gid ?? MANAGED_PERSONAL_AGY_GUEST_UID,
+    agySha: options.agySha256 ?? MANAGED_PERSONAL_AGY_SHA256, uid: options.uid ?? guestUid, gid: options.gid ?? guestUid,
     programs: [...(options.programs ?? MANAGED_PERSONAL_AGY_GUEST_PROGRAMS)], requireRoot: options.requireRoot !== false, readFiles: runtime.readFiles, readFixtureSha: runtime.readFixtureSha256,
     capabilityJson: JSON.stringify(managedPersonalAgyCapabilityEvidence(capability, options.capabilityFiles)), capabilityText: agyCapabilityManifestText(capability),
     manifest: runtime.source.entries, manifestSha: runtime.source.manifestSha256, mountinfo: options.mountinfo ?? "/proc/self/mountinfo", generation, runId: runtime.runId,
@@ -559,7 +585,7 @@ export function managedPersonalAgyLiveGuestSelection(runtime: ManagedPersonalAgy
     version: 1, mode: MANAGED_PERSONAL_AGY_LIVE_MODE, workerId: runtime.workerId, runId: runtime.runId, adapterPath: MANAGED_PERSONAL_AGY_ADAPTER_PATH,
     agy: { path: MANAGED_PERSONAL_AGY_EXECUTABLE, version: MANAGED_PERSONAL_AGY_VERSION, sha256: MANAGED_PERSONAL_AGY_SHA256 },
     model: MANAGED_PERSONAL_AGY_MODEL, catalog: [...MANAGED_PERSONAL_AGY_CATALOG], keyringDir: MANAGED_PERSONAL_AGY_GUEST_KEYRING, cliStateDir: MANAGED_PERSONAL_AGY_GUEST_CLI_STATE,
-    readFiles: managedPersonalAgyReadTargets(runtime.readFiles), liveTrial: { ...MANAGED_PERSONAL_AGY_LIVE_INTENT }, readFixtureSha256: runtime.readFixtureSha256,
+    readFiles: managedPersonalAgyReadTargets(runtime.readFiles), liveTrial: { ...runtime.liveTrial }, readFixtureSha256: runtime.readFixtureSha256,
     sourceManifestSha256: runtime.source.manifestSha256, provisionGeneration: runtime.provisionGeneration, provisionEvidenceSha256: runtime.provisionEvidenceSha256
   };
   return parseManagedPersonalAgyGuestSelection(JSON.stringify(selection)) as ManagedPersonalAgyLiveGuestSelection;
