@@ -29,6 +29,10 @@ const settings = {
 test("worker settings accept exact role model preferences", () => {
   const value = normalizeWorkerSettings(settings, "fixture");
   assert.deepEqual(value.modelPreferences, settings.modelPreferences);
+  assert.equal(value.reviewSelection, "ordered");
+  assert.equal(normalizeWorkerSettings({ ...settings, reviewSelection: "round-robin" }, "fixture").reviewSelection, "round-robin");
+  assert.throws(() => normalizeWorkerSettings({ ...settings, reviewSelection: "random" }, "fixture"), /reviewSelection/);
+  assert.throws(() => normalizeWorkerSettings({ reviewSelection: "round-robin", modelPreferences: { ...settings.modelPreferences, review: ["agy/gemini-4-neon:high", "agy/gemini-4-carbon:high"] } }, "fixture"), /one route per provider/);
   assert.throws(() => normalizeWorkerSettings({ modelPreferences: { ...settings.modelPreferences, work: ["openai-codex/gpt:max"] } }, "fixture"), /selection|xhigh/);
   assert.throws(() => normalizeWorkerSettings({ defaultRoute: "openai-codex/gpt:xhigh" }, "fixture"), /unsupported/);
 });
@@ -95,7 +99,7 @@ test("worker_run work start persists a v2 registry receipt before deferred launc
       now: () => new Date("2026-01-01T00:00:00.000Z"), random: () => "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       launch: () => { throw new Error("deferred launch must not run during receipt test"); }
     });
-    const model = { id: "gpt-5.6-sol", name: "gpt-5.6-sol", provider: "openai-codex", api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 } as Model<Api>;
+    const model = { id: "gpt-6.3-astra", name: "gpt-6.3-astra", provider: "openai-codex", api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 } as Model<Api>;
     const context = extensionToolContext({ cwd: root, sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => "parent" }, modelRegistry: { hasConfiguredAuth: () => true, getAll: () => [model] }, isIdle: () => true, hasPendingMessages: () => false, ui: { notify() {} } } as unknown as ExtensionContext);
     for (const handler of handlers.get("session_start") ?? []) await handler({}, context);
     const tool = tools.find((candidate) => candidate.name === "worker_run")!;
@@ -174,7 +178,7 @@ test("deferred turn_end launch rechecks generation and settles failed before lau
       assertPackageGeneration() { checks += 1; if (checks >= 4) throw new Error("Fully quit and restart Pi; mixed generation."); },
       launch: () => { launches += 1; throw new Error("launch must not run after generation drift"); }
     });
-    const model = { id: "gpt-5.6-sol", name: "gpt-5.6-sol", provider: "openai-codex", api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 } as Model<Api>;
+    const model = { id: "gpt-6.3-astra", name: "gpt-6.3-astra", provider: "openai-codex", api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 } as Model<Api>;
     const context = extensionToolContext({ cwd: root, sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => "parent" }, modelRegistry: { hasConfiguredAuth: () => true, getAll: () => [model] }, isIdle: () => true, hasPendingMessages: () => false, ui: { notify() {} } } as unknown as ExtensionContext);
     for (const handler of handlers.get("session_start") ?? []) await handler({}, context);
     const result = await tools.find((tool) => tool.name === "worker_run")!.execute!("generation-launch", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "Implement." }] }, new AbortController().signal, undefined, context);
@@ -506,7 +510,7 @@ test("worker_run snapshots require nonempty call IDs and exact result run identi
     now: () => new Date("2026-01-01T00:00:00.000Z"), random: () => `${String(++randomIndex).padStart(8, "0")}-0000-4000-8000-000000000000`,
     launch: () => { throw new Error("snapshot identity test does not launch workers"); }
   });
-  const model = { id: "gpt-5.6-sol", name: "gpt-5.6-sol", provider: "openai-codex", api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 } as Model<Api>;
+  const model = { id: "gpt-6.3-astra", name: "gpt-6.3-astra", provider: "openai-codex", api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 } as Model<Api>;
   const context = extensionToolContext({ cwd: root, sessionManager: { getSessionFile: () => sessionFile, getSessionId: () => "parent" }, modelRegistry: { hasConfiguredAuth: () => true, getAll: () => [model] }, isIdle: () => true, hasPendingMessages: () => false, ui: { notify() {} } } as unknown as ExtensionContext);
   const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text } as never;
   const signal = new AbortController().signal;

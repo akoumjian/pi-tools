@@ -25,6 +25,7 @@ import { WorkerControlParamsV2, WorkerMergeApplyParams, WorkerMergeTestParams, W
 import { applyPreparedWorkerMerges, consumePreparedMergeSet, prepareWorkerMerges, readPreparedMergeSet, restoreConsumedPreparedMergeSet } from "./merge.js";
 import {
   abandonWorkerDiscard, activeRunsForParent, claimPreparedSetApply, claimWorkerAcceptedSettlement, clearWorkerRecoveryError, claimWorkerDiscard, claimWorkerRecoveryDiscard, markWorkerCleanupRecovery, claimWorkerDelivery, claimWorkerRun, claimWorkerTerminalIntent,
+  lastReviewProvider, ReviewRotationConflict, type ReviewRotation,
   countWorkers, createWorkerRunBatch, finalizeClaimedWorkerRun, finalizeWorkerDiscard, finalizeWorkerRunLaunch, findWorkerRunById, finishPreparedSetApply,
   getWorker, getWorkerDeliveryForRun, getWorkerRun, listWorkerRuns, listWorkers, markWorkerDeliveryDelivered, markWorkerDeliverySendStarted, openWorkerRegistry, pendingWorkerDeliveries,
   currentParentRuntime, latestParentRuntimeMembers, parentRuntimeMemberForGeneration, promoteParentRuntime, readPreparedSetRecord, recordWorkerSettlementRecovery, reconcileWorkerDeliveries, registerParentRuntimeAndRecoverClaims, recoverInterruptedPreparedSetAppliesForParent, releasePreparedSetApply, releaseWorkerDeliveryClaim, releaseWorkerRunClaim, recoverProvablyDeadWorkerDeliveryClaim, recoverProvablyDeadWorkerRunClaim, requestWorkerCancellation, requestWorkerFailure, retireParentRuntime, setClaimedWorkerTerminalIntent, setWorkerRecoveryError, storePreparedSet,
@@ -33,7 +34,7 @@ import {
 } from "./registry.js";
 import { readWorkerRuntimeResult } from "./runtime.js";
 
-import { preferredWorkerModel, independentWorkerCandidates } from "./settings.js";
+import { preferredWorkerModel, independentWorkerCandidates, readWorkerSettings } from "./settings.js";
 import { CURRENT_WORKER_STORAGE_LAYOUT, createWorkerId, createWorkerRunId, defaultWorkerRoots, provisionWorkerPaths, storedWorkerPaths, workerHostJobRoot, workerPaths, workerPreparedRoot, type WorkerPaths, type WorkerRoots } from "./identity.js";
 import { createWorkerSession, forkWorkerSession, readWorkerSessionHeader, readWorkerSessionRange, readWorkerSessionText, verifyWorkerSession } from "./session.js";
 import { launchWorkerHost, managedAgyPrimaryWorkerRoute, readWorkerHostProcess, readWorkerHostSettlement, resolveExecutable, resolveWorkerBeadsRouteAsync, WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS, type ResolveWorkerBeadsRouteOptions, type WorkerBeadsRoute, type WorkerLaunchRecord } from "./runner.js";
@@ -360,35 +361,47 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     execute: async (toolCallId: string, params: WorkerRunInputV2, signal: AbortSignal, onUpdate: any, context: ExtensionContext): Promise<AgentToolResult<any>> => {
       clearOperationSnapshot(toolCallId);
       assertCurrentPackageGeneration();
-      throwIfAborted(signal);
       const parentSessionFile = requireParentSession(context);
       assertCurrentRuntimeAuthority(parentSessionFile);
-      const planned = preflightBatch(params, context, parentSessionFile);
+      let planned: PlannedRun[];
+      for (let attempt = 0; ; attempt++) {
+        throwIfAborted(signal);
+        const reviewRotation: ReviewRotation = new Map();
+        planned = preflightBatch(params, context, parentSessionFile, reviewRotation);
+        const timestamp = now().toISOString();
+        try {
+          for (const plan of planned) if (plan.role === "integration" && plan.consumedPrepared && plan.preparedId) assertIntegrationTargetsCurrent(trustedPreparedSet(getRegistry(), parentSessionFile, plan.preparedId));
+          const items: WorkerBatchCreateItem[] = planned.map((plan) => {
+            const session = plan.runRuntime.pendingWorkSessionId ? undefined : sessionIdentity(plan.paths);
+            const sessionStartLine = session ? plan.sessionStartLine ?? (plan.newWorker ? 2 : undefined) : undefined;
+            if (session && sessionStartLine === undefined) throw new Error(`Worker ${plan.workerId} has no retained session boundary for resume.`);
+            const run: WorkerRunRecord = { runId: plan.runId, workerId: plan.workerId, status: "queued", taskIds: plan.taskIds, modelSelection: plan.modelSelection,
+              completionDelivery: plan.request.completionDelivery ?? "steer", ...(plan.binding ? { binding: plan.binding } : {}), jobId: plan.jobId,
+              stdoutLog: path.join(plan.runRuntime.runDir, "launch-stdout.log"), stderrLog: path.join(plan.runRuntime.runDir, "launch-stderr.log"), ...(sessionStartLine === undefined ? {} : { sessionStartLine }),
+              repositories: [], artifacts: [], errors: [], runtime: plan.runRuntime, createdAt: timestamp };
+            if (plan.newWorker) return { kind: "new", worker: { workerId: plan.workerId, parentSessionFile, role: plan.role, status: "queued", activeRunId: plan.runId,
+              taskIds: plan.taskIds, modelSelection: plan.modelSelection, ...(session ? { sessionId: session.sessionId, sessionFile: session.sessionFile } : {}),
+              workspaceRoot: plan.paths.workspaceRoot, runtime: plan.workerRuntime, createdAt: timestamp, updatedAt: timestamp }, run };
+            return { kind: "resume", workerId: plan.workerId, expectedVersion: plan.expectedVersion!, taskIds: plan.taskIds, runtime: plan.workerRuntime, run };
+          });
+          await overrides.beforeCreateRunBatch?.();
+          throwIfAborted(signal);
+          createWorkerRunBatch(getRegistry(), {
+            items, reviewRotation,
+            reviewLeases: planned.filter((plan) => plan.role === "review").map((plan) => ({ subjectWorkerId: (plan.binding as any).reviewedWorkerId as string, reviewerWorkerId: plan.workerId, reviewedRunId: plan.reviewedRunId! })),
+            consumedPrepared: planned.filter((plan) => plan.consumedPrepared).map((plan) => ({ preparedId: plan.preparedId!, parentSessionFile })),
+            authority: { parentSessionFile, runtimeGeneration }, now: timestamp
+          });
+          break;
+        } catch (error) {
+          rollbackPlans(planned, parentSessionFile);
+          // Only repeat disposable new-review preflight. Never replay resumes,
+          // work forks, integration moves or a batch that has already queued.
+          if (!(error instanceof ReviewRotationConflict) || attempt >= 3 ||
+              !planned.every(plan => plan.newWorker && plan.role === "review")) throw error;
+        }
+      }
       const operation = plannedRunOperation(planned);
-      const timestamp = now().toISOString();
-      try {
-        for (const plan of planned) if (plan.role === "integration" && plan.consumedPrepared && plan.preparedId) assertIntegrationTargetsCurrent(trustedPreparedSet(getRegistry(), parentSessionFile, plan.preparedId));
-        const items: WorkerBatchCreateItem[] = planned.map((plan) => {
-          const session = plan.runRuntime.pendingWorkSessionId ? undefined : sessionIdentity(plan.paths);
-          const sessionStartLine = session ? plan.sessionStartLine ?? (plan.newWorker ? 2 : undefined) : undefined;
-          if (session && sessionStartLine === undefined) throw new Error(`Worker ${plan.workerId} has no retained session boundary for resume.`);
-          const run: WorkerRunRecord = { runId: plan.runId, workerId: plan.workerId, status: "queued", taskIds: plan.taskIds, modelSelection: plan.modelSelection,
-            completionDelivery: plan.request.completionDelivery ?? "steer", ...(plan.binding ? { binding: plan.binding } : {}), jobId: plan.jobId,
-            stdoutLog: path.join(plan.runRuntime.runDir, "launch-stdout.log"), stderrLog: path.join(plan.runRuntime.runDir, "launch-stderr.log"), ...(sessionStartLine === undefined ? {} : { sessionStartLine }),
-            repositories: [], artifacts: [], errors: [], runtime: plan.runRuntime, createdAt: timestamp };
-          if (plan.newWorker) return { kind: "new", worker: { workerId: plan.workerId, parentSessionFile, role: plan.role, status: "queued", activeRunId: plan.runId,
-            taskIds: plan.taskIds, modelSelection: plan.modelSelection, ...(session ? { sessionId: session.sessionId, sessionFile: session.sessionFile } : {}),
-            workspaceRoot: plan.paths.workspaceRoot, runtime: plan.workerRuntime, createdAt: timestamp, updatedAt: timestamp }, run };
-          return { kind: "resume", workerId: plan.workerId, expectedVersion: plan.expectedVersion!, taskIds: plan.taskIds, runtime: plan.workerRuntime, run };
-        });
-        await overrides.beforeCreateRunBatch?.();
-        createWorkerRunBatch(getRegistry(), {
-          items,
-          reviewLeases: planned.filter((plan) => plan.role === "review").map((plan) => ({ subjectWorkerId: (plan.binding as any).reviewedWorkerId as string, reviewerWorkerId: plan.workerId, reviewedRunId: plan.reviewedRunId! })),
-          consumedPrepared: planned.filter((plan) => plan.consumedPrepared).map((plan) => ({ preparedId: plan.preparedId!, parentSessionFile })),
-          authority: { parentSessionFile, runtimeGeneration }, now: timestamp
-        });
-      } catch (error) { rollbackPlans(planned, parentSessionFile); throw error; }
       const parentSessionId = context.sessionManager.getSessionId();
       for (const plan of planned) {
         pending.set(plan.runId, { workerId: plan.workerId, runId: plan.runId, parentSessionFile, parentSessionId, runtime: plan.runRuntime });
@@ -470,7 +483,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     const root=path.resolve(preparedRoot);const currentTargets=current.repositories.map((item)=>`${item.targetRepo}\0${item.targetRef}`).sort().join("\n");const database=getRegistry().database;const removed:string[]=[];database.exec("BEGIN IMMEDIATE");try{const rows=database.prepare("SELECT prepared_id,status FROM prepared_sets WHERE parent_session_file=? AND prepared_id<>? AND apply_nonce IS NULL AND status IN ('ready','resolution_required','partial','failed')").all(current.parentSessionFile,current.preparedId) as Array<{prepared_id:string;status:string}>;for(const row of rows){try{const priorRepositories=database.prepare("SELECT record_json FROM prepared_repositories WHERE prepared_id=? ORDER BY repository_id").all(row.prepared_id) as Array<{record_json:string}>;const targets=priorRepositories.map(({record_json})=>JSON.parse(record_json) as {targetRepo:string;targetRef:string}).map((item)=>`${item.targetRepo}\0${item.targetRef}`).sort().join("\n");if(targets!==currentTargets)continue;const changed=database.prepare("UPDATE prepared_sets SET status='superseded',updated_at=? WHERE prepared_id=? AND parent_session_file=? AND status=? AND apply_nonce IS NULL").run(now().toISOString(),row.prepared_id,current.parentSessionFile,row.status);if(Number(changed.changes)===1)removed.push(row.prepared_id);}catch{}}database.exec("COMMIT");}catch(error){database.exec("ROLLBACK");throw error;}for(const preparedId of removed)rmSync(path.join(root,preparedId),{recursive:true,force:true});
   }
 
-  function preflightBatch(params: WorkerRunInputV2, context: ExtensionContext, parentSessionFile: string): PlannedRun[] {
+  function preflightBatch(params: WorkerRunInputV2, context: ExtensionContext, parentSessionFile: string, reviewRotation: ReviewRotation): PlannedRun[] {
     const plans: PlannedRun[] = []; const resumed = new Set<string>(); let pendingReservation: { paths: WorkerPaths; runId: string } | undefined;
     try {
       for (const request of params.runs) {
@@ -534,7 +547,14 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
         }
         else { integrationSet = trustedPreparedSet(getRegistry(), parentSessionFile, request.preparedId); inputs = validateAdditionalInputs({ values: request.additionalInputs, role, workspaceRoot: paths.workspaceRoot, runtimeRoot }); }
         const excludedProvider = subject ? reviewedRunProvider(subject.run) : undefined;
-        const modelSelection = resolveModel(role, role === "work" ? request.modelSelection : undefined, context, excludedProvider);
+        const settings = readWorkerSettings();
+        const rotate = excludedProvider && settings.reviewSelection === "round-robin";
+        const cursor = rotate ? reviewRotation.get(excludedProvider) : undefined;
+        const last = rotate ? cursor?.selected ?? lastReviewProvider(getRegistry(), excludedProvider) : undefined;
+        const modelSelection = resolveModel(role, role === "work" ? request.modelSelection : undefined, context, excludedProvider, settings, last);
+        if (rotate) {
+          reviewRotation.set(excludedProvider, { previous: cursor ? cursor.previous : last, selected: parseWorkerModelSelection(modelSelection).provider });
+        }
         provisionWorkerPaths(paths);
         try { if (role === "work") cacheLineage = { ...prepareWorkerCacheLineage({ stateRoot: roots.stateRoot, workerStateDir: prepareCacheLineageDirectory(paths, reservedRunId), parentSessionFile, parentSessionId: context.sessionManager.getSessionId(), route: parseWorkerModelSelection(modelSelection), now: now() }), hostGeneration: reservedRunId }; }
         catch (error) { rmSync(paths.stateDir, { recursive: true, force: true }); throw error; }
@@ -1723,9 +1743,9 @@ function retainedWorkerRuntime(worker: WorkerRegistryRecord): Partial<WorkerRunt
 function parseWorkerModelSelection(value: string): { provider: string; model: string; thinkingLevel: string } { const slash = value.indexOf("/"); const colon = value.lastIndexOf(":"); if (slash < 1 || colon <= slash + 1) throw new Error(`Invalid worker model selection: ${value}.`); return { provider: value.slice(0, slash), model: value.slice(slash + 1, colon), thinkingLevel: value.slice(colon + 1) }; }
 function reviewedRunProvider(run: WorkerRunRecord): string { if (!run.modelSelection) throw new Error(`Reviewed run ${run.runId} has no model provider provenance.`); return parseWorkerModelSelection(run.modelSelection).provider; }
 function roleInstructionsFor(role: WorkerRole): string { return workerRoleInstructions(role).text; }
-function resolveModel(role: WorkerRole, explicit: string | undefined, context: ExtensionContext, excludedProvider?: string): string {
+function resolveModel(role: WorkerRole, explicit: string | undefined, context: ExtensionContext, excludedProvider?: string, settings = readWorkerSettings(), lastReviewer?: string): string {
   const errors: string[] = [];
-  const candidates = independentWorkerCandidates(preferredWorkerModel(role, explicit), excludedProvider);
+  const candidates = independentWorkerCandidates(preferredWorkerModel(role, explicit, settings), excludedProvider, lastReviewer);
   if (!candidates.length && explicit !== undefined && excludedProvider) {
     throw new Error(`Selection ${explicit} is not independent from the subject provider ${excludedProvider}.`);
   }
@@ -1733,15 +1753,28 @@ function resolveModel(role: WorkerRole, explicit: string | undefined, context: E
     try {
       if (requested.startsWith(`${AGY_PRIMARY_PROVIDER}/`)) {
         assertManagedAgyPrimaryRoute(requested, role);
-        // An automatic preference is never consent to use a separate test account.
-        if (explicit === undefined && !workerAgyLogin(getAgentDir())) {
-          errors.push("No dedicated /agy:login enrollment for this worker.");
-          continue;
-        }
         if (!offersAgyRoute(context.modelRegistry.getAll(), requested)) {
           if (explicit !== undefined) throw new Error("Model or thinking level not in the agy catalog. Run /agy:refresh.");
           errors.push("Model or thinking level not in the agy catalog.");
           continue;
+        }
+        // Skip unavailable automatic routes before planning mounts. Explicit and
+        // retained selections never fall back; finishPlan still rechecks identity.
+        if (explicit === undefined) {
+          try {
+            const login = workerAgyLogin(getAgentDir());
+            if (!login) throw new Error("Missing enrollment.");
+            assertWorkerAgySession(context.sessionManager.getSessionId(), login.identitySha256);
+          } catch {
+            // Login errors can contain private paths; never include them in the warning.
+            const warning = `Skipped automatic agy ${role} selection: cannot verify the active login for this Pi window. Check /agy:accounts.`;
+            errors.push(warning);
+            try {
+              if (context.hasUI) context.ui.notify(warning, "warning");
+              else process.stderr.write(`Warning: ${warning}\n`);
+            } catch { /* A stale notification context must not prevent fallback. */ }
+            continue;
+          }
         }
         return requested;
       }

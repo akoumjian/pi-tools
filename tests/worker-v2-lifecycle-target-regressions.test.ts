@@ -10,7 +10,10 @@ import { fileURLToPath } from "node:url";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { registerWorkerExtension } from "../extensions/worker/index.js";
-import { currentParentRuntime, getWorker, getWorkerRun, listWorkers, markWorkerDeliverySendStarted, openWorkerRegistry, registerParentRuntime, settleWorkerRun, storePreparedSet } from "../extensions/worker/registry.js";
+import { bindWorkerAgySession, workerAgyLogin } from "../extensions/worker/agy-primary-settings.js";
+import { personalAgyRelease, writeFakeSealedSource } from "./fixtures/agy-personal-fixture.js";
+import type { WorkerSandboxRelease } from "../extensions/worker/sandbox.js";
+import { lastReviewProvider, currentParentRuntime, getWorker, getWorkerRun, listWorkers, markWorkerDeliverySendStarted, openWorkerRegistry, registerParentRuntime, settleWorkerRun, storePreparedSet } from "../extensions/worker/registry.js";
 import type { ManagedAsyncJobHandle, JobMeta } from "../extensions/async-shell/index.js";
 import { prepareWorkerMerges } from "../extensions/worker/merge.js";
 import { asyncJobProcessStartToken } from "../extensions/_shared/async-job.js";
@@ -18,12 +21,12 @@ import { workerHostJobIdentity } from "../extensions/_shared/worker-host-job.js"
 import { WORKER_LAUNCH_BEADS_ROUTE_TIMEOUT_MS } from "../extensions/worker/runner.js";
 import { extensionToolContext } from "./fixtures/extension-tool-context.js";
 
-const model = (provider: string, id: string) => ({ id, name: id, provider, api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 }) as Model<Api>;
+const model = (provider: string, id: string) => ({ id, name: id, provider, api: "openai-responses", baseUrl: "https://example.invalid", reasoning: true, thinkingLevelMap: { high: "high", xhigh: "xhigh" }, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 10000 }) as Model<Api>;
 
 type Launch = { record: any; runtime: any; resolve(job: JobMeta): void; handle: ManagedAsyncJobHandle; job(status: JobMeta["status"], exitCode?: number): JobMeta };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function fixture(options: { tui?: boolean; staleWarningContext?: boolean; sendMessageThrows?: boolean; launchThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferRemove?: boolean; sandboxThrows?: boolean; deferSandbox?: boolean; deferBeadsRoute?: boolean; virtualBeadsRouteDurationMs?: number; beadsRouteFailure?: "invalid" | "error" | "timeout"; staleOnReload?: boolean; launchReadsContext?: boolean; revokeClaimDuringLaunchOnce?: boolean; sandboxOutage?: boolean; ownerWaitTimeoutMs?: number; ownerProbeIntervalMs?: number; readProcessStartToken?: (pid: number) => string | undefined; probeHostIdentity?: () => "alive" | "dead" | "unknown"; beforeCreateRunBatch?: () => void | Promise<void>; signalHostIdentity?: (_identity: any, signal: NodeJS.Signals) => boolean; models?: Model<Api>[]; authenticatedProviders?: string[] } = {}) {
+async function fixture(options: { tui?: boolean; staleWarningContext?: boolean; sendMessageThrows?: boolean; launchThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferRemove?: boolean; sandboxThrows?: boolean; deferSandbox?: boolean; deferBeadsRoute?: boolean; virtualBeadsRouteDurationMs?: number; beadsRouteFailure?: "invalid" | "error" | "timeout"; staleOnReload?: boolean; launchReadsContext?: boolean; revokeClaimDuringLaunchOnce?: boolean; sandboxOutage?: boolean; ownerWaitTimeoutMs?: number; ownerProbeIntervalMs?: number; readProcessStartToken?: (pid: number) => string | undefined; probeHostIdentity?: () => "alive" | "dead" | "unknown"; beforeCreateRunBatch?: () => void | Promise<void>; signalHostIdentity?: (_identity: any, signal: NodeJS.Signals) => boolean; models?: Model<Api>[]; authenticatedProviders?: string[]; agyRelease?: boolean } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "pi-worker-v2-lifecycle-"));
   const runtimeRoot = path.join(root, "runtime"); const workersRoot = path.join(runtimeRoot, "workers"); mkdirSync(workersRoot, { recursive: true });
   const bdPath = path.join(root, "bd"); writeFileSync(bdPath, `#!/usr/bin/env node
@@ -39,8 +42,9 @@ const a=process.argv.slice(2);if(a[0]==='where')console.log(JSON.stringify({pref
   if (options.deferBeadsRoute) blockBeadsRoute();
   if (options.deferRemove) removeGate = new Promise<void>((resolve) => { releaseRemove = resolve; });
   const random = () => `${(++counter).toString(16).padStart(8, "0")}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`;
-  const baseContext = extensionToolContext({ cwd: root, hasUI: options.tui ?? false, mode: options.tui ? "tui" : "rpc", sessionManager: session, modelRegistry: { hasConfiguredAuth: (candidate: Model<Api>) => options.authenticatedProviders?.includes(candidate.provider) ?? true, getAll: () => options.models ?? [model("openai-codex", "gpt-5.6-sol"), model("anthropic", "claude-opus-5-5")] }, thinkingLevel: "xhigh", isIdle: () => true, hasPendingMessages: () => false, ui: { notify(message: string) { notifications.push(message); } } } as unknown as ExtensionContext);
+  const baseContext = extensionToolContext({ cwd: root, hasUI: options.tui ?? false, mode: options.tui ? "tui" : "rpc", sessionManager: session, modelRegistry: { hasConfiguredAuth: (candidate: Model<Api>) => options.authenticatedProviders?.includes(candidate.provider) ?? true, getAll: () => options.models ?? [model("openai-codex", "gpt-6.3-astra"), model("anthropic", "claude-opus-5-5")] }, thinkingLevel: "xhigh", isIdle: () => true, hasPendingMessages: () => false, ui: { notify(message: string) { notifications.push(message); } } } as unknown as ExtensionContext);
   const dependencies = {
+    ...(options.agyRelease ? { sandboxRelease: personalAgyRelease() as WorkerSandboxRelease } : {}),
     runtimeRoot, roots: { stateRoot: workersRoot, workspaceRoot: workersRoot }, codeRoot: root, preparedRoot: path.join(runtimeRoot, "prepared"), targetRoot: root, bdPath, sbxPath: "/fake/sbx", random, now: () => new Date(`2026-01-01T00:00:${String(counter).padStart(2, "0")}.000Z`),
     waitForHostIdentity: async () => {}, ...(options.probeHostIdentity ? { probeHostIdentity: options.probeHostIdentity } : {}), ...(options.signalHostIdentity ? { signalHostIdentity: options.signalHostIdentity } : {}),
     hostTerminationGraceAttempts: 2, hostForcedTerminationAttempts: 2, hostProbeDelayMs: 1, ownerWaitTimeoutMs: options.ownerWaitTimeoutMs ?? 12_000, ownerProbeIntervalMs: options.ownerProbeIntervalMs ?? 20,
@@ -958,16 +962,142 @@ test("only completed work and integration outcomes are review-ready", async () =
   } finally { await f.close(); }
 });
 
+test("stale review cursor replans only new reviews, at most three times after the initial attempt", async () => {
+  let attempts = 0;
+  let conflicts = 0;
+  const f = await fixture({ beforeCreateRunBatch() {
+    attempts++;
+    if (!conflicts) return;
+    conflicts--;
+    // A different registry connection moved this provider's cursor after preflight.
+    const other = f.registry();
+    try {
+      const current = lastReviewProvider(other, "openai-codex");
+      other.database.prepare("INSERT OR REPLACE INTO registry_meta(key, value) VALUES(?, ?)")
+        .run("review-provider:openai-codex", current === "agy" ? "anthropic" : "agy");
+    } finally { other.close(); }
+  } });
+  try {
+    const work = { action: "start", role: "work", taskIds: ["personal-test"], instructions: "subject" };
+    const subject = receipt(await f.call("worker_run", { runs: [work] }));
+    await f.event("turn_end");
+    await complete(f, subject);
+    const review = { action: "start", role: "review", reviewedRunId: subject.runId };
+    const before = readdirSync(f.workersRoot).sort();
+    for (const [runs, limit] of [[[review, work], 1], [[review], 4]] as const) {
+      attempts = 0;
+      conflicts = 10;
+      await assert.rejects(f.call("worker_run", { runs }), /Retry the unqueued batch/);
+      assert.equal(attempts, limit);
+      assert.deepEqual(readdirSync(f.workersRoot).sort(), before);
+      const db = f.registry();
+      try {
+        assert.equal(getWorker(db, subject.workerId)!.reviewedByWorkerId, undefined);
+        assert.equal(listWorkers(db, { parentSessionFile: realpathSync(f.session.getSessionFile()!) }).total, 1);
+      } finally { db.close(); }
+    }
+    attempts = 0;
+    conflicts = 1;
+    const winner = receipt(await f.call("worker_run", { runs: [review] }));
+    assert.equal(attempts, 2);
+    assert.equal(f.launches.length, 1, "replanning never dispatches a review");
+    await f.call("worker_control", { action: "cancel", workerId: winner.workerId });
+  } finally { await f.close(); }
+});
+
+test("round-robin commits new independent reviews in queue order, not preflight or resume order", async () => {
+  const agentDir = realpathSync(await mkdtemp(path.join(tmpdir(), "review-rotation-agent-")));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const neon = { ...model("agy", "gemini-4-neon"), api: "agy-acp-primary" } as Model<Api>;
+  const models = [model("openai-codex", "gpt-6.3-astra"), model("anthropic", "claude-opus-5-5"), neon];
+  const f = await fixture({ models, agyRelease: true, tui: true });
+  const sessionId = f.session.getSessionId();
+  const runs = (result: any) => result.details.runs as Array<{ workerId: string; runId: string; modelSelection: string }>;
+  const cursor = () => {
+    const db = f.registry();
+    try { return lastReviewProvider(db, "openai-codex"); } finally { db.close(); }
+  };
+  const selectAccount = (name: string) => {
+    const credentialSource = path.join(agentDir, `agy-login.${name}`);
+    if (!existsSync(credentialSource)) writeFakeSealedSource(credentialSource, name);
+    writeFileSync(path.join(agentDir, "agy-primary.json"), JSON.stringify({ version: 1, agy: "/usr/local/bin/agy", credentialSource }), { mode: 0o600 });
+    bindWorkerAgySession(sessionId, workerAgyLogin(agentDir)!.identitySha256);
+  };
+  const review = (item: { runId: string }) => ({ action: "start", role: "review", reviewedRunId: item.runId });
+  const opusRoute = "anthropic/claude-opus-5-5:xhigh", neonRoute = "agy/gemini-4-neon:high";
+  try {
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const subjects = runs(await f.call("worker_run", { runs: [1, 2, 3].map(i => ({ action: "start", role: "work", taskIds: [`personal-test${i}`], instructions: "subject" })) }));
+    await f.event("turn_end");
+    for (const subject of subjects) {
+      assert.equal(subject.modelSelection, "openai-codex/gpt-6.3-astra:high");
+      await complete(f, subject);
+    }
+    // A failed lease claim rolls back the cursor in the same transaction.
+    await assert.rejects(f.call("worker_run", { runs: [review(subjects[0]), review(subjects[0])] }), /not available for review/);
+    assert.equal(cursor(), undefined);
+    const missingLogin = runs(await f.call("worker_run", { runs: [review(subjects[0])] }))[0];
+    assert.equal(missingLogin.modelSelection, opusRoute);
+    await f.call("worker_control", { action: "cancel", workerId: missingLogin.workerId });
+    selectAccount("abc123");
+    bindWorkerAgySession(sessionId, "stale-window");
+    await assert.rejects(f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "explicit", modelSelection: neonRoute }] }), /account changed/);
+    for (const invalid of [false, true]) {
+      if (invalid) writeFileSync(path.join(agentDir, "agy-primary.json"), "malformed registry");
+      f.notifications.length = 0;
+      const fallback = runs(await f.call("worker_run", { runs: [review(subjects[0])] }))[0];
+      assert.equal(fallback.modelSelection, opusRoute);
+      assert.equal(cursor(), "anthropic");
+      assert.ok(f.notifications.some(message => message.includes("Skipped automatic agy review") && !message.includes(agentDir)));
+      const db = f.registry();
+      try { assert.equal(getWorkerRun(db, fallback.workerId, fallback.runId)!.runtime?.personalAgy, undefined); }
+      finally { db.close(); }
+      await f.call("worker_control", { action: "cancel", workerId: fallback.workerId });
+    }
+    selectAccount("abc123");
+    const concurrent = await Promise.all(subjects.slice(0, 2).map(async (subject: { runId: string }) =>
+      runs(await f.call("worker_run", { runs: [review(subject)] }))[0]));
+    assert.deepEqual(concurrent.map(r => r.modelSelection).sort(), [neonRoute, opusRoute].sort());
+    assert.equal(cursor(), "anthropic");
+    for (const r of concurrent) await f.call("worker_control", { action: "cancel", workerId: r.workerId });
+    const replay = { action: "resume", workerId: concurrent.find(r => r.modelSelection === neonRoute)!.workerId, instructions: "continue" };
+    selectAccount("def456");
+    await assert.rejects(f.call("worker_run", { runs: [replay] }), /original agy account/);
+    selectAccount("abc123");
+    assert.equal(runs(await f.call("worker_run", { runs: [replay] }))[0].modelSelection, neonRoute);
+    assert.equal(cursor(), "anthropic");
+    await f.call("worker_control", { action: "cancel", workerId: replay.workerId });
+    const next = await f.reload();
+    const batch = runs(await next.call("worker_run", { runs: subjects.map(review) }));
+    assert.deepEqual(batch.map((r: { modelSelection: string }) => r.modelSelection), [neonRoute, opusRoute, neonRoute]);
+    assert.equal(cursor(), "agy");
+    for (const r of batch) await next.call("worker_control", { action: "cancel", workerId: r.workerId });
+    const restarted = await f.reload();
+    const afterRestart = runs(await restarted.call("worker_run", { runs: [review(subjects[0])] }))[0];
+    assert.equal(afterRestart.modelSelection, opusRoute);
+    await restarted.call("worker_control", { action: "cancel", workerId: afterRestart.workerId });
+    models.pop(); // no Neon catalog offer, even with enrollment
+    const noOffer = runs(await restarted.call("worker_run", { runs: [review(subjects[1])] }))[0];
+    assert.equal(noOffer.modelSelection, opusRoute);
+    await restarted.call("worker_control", { action: "cancel", workerId: noOffer.workerId });
+  } finally {
+    bindWorkerAgySession(sessionId, undefined);
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    await f.close();
+    rmSync(agentDir, { recursive: true, force: true });
+  }
+});
+
 test("review selection is provider-independent and fails closed without an alternative provider", async () => {
   const f = await fixture(); try {
     const anthropicSubject = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "subject", modelSelection: "anthropic/claude-opus-5-5:xhigh" }] }));
     await f.event("turn_end"); await complete(f, anthropicSubject);
     const openaiReview = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "review", reviewedRunId: anthropicSubject.runId }] }));
-    let db = f.registry(); assert.equal(getWorker(db, openaiReview.workerId)!.modelSelection, "openai-codex/gpt-5.6-sol:xhigh"); db.close();
+    let db = f.registry(); assert.equal(getWorker(db, openaiReview.workerId)!.modelSelection, "openai-codex/gpt-6.3-astra:high"); db.close();
     await f.event("turn_end"); await f.call("worker_control", { action: "cancel", workerId: openaiReview.workerId });
   } finally { await f.close(); }
 
-  const onlyOpenAi = await fixture({ models: [model("openai-codex", "gpt-5.6-sol")] }); try {
+  const onlyOpenAi = await fixture({ models: [model("openai-codex", "gpt-6.3-astra")] }); try {
     const subject = receipt(await onlyOpenAi.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "subject" }] }));
     await onlyOpenAi.event("turn_end"); await complete(onlyOpenAi, subject);
     await assert.rejects(onlyOpenAi.call("worker_run", { runs: [{ action: "start", role: "review", reviewedRunId: subject.runId }] }), /independent from subject provider openai-codex/);
