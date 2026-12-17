@@ -3,6 +3,7 @@
   "files": [
     "extensions/_shared/acp-delegate-activity.ts",
     "extensions/_shared/acp-delegate-provenance.ts",
+    "extensions/_shared/agy-accounts.ts",
     "extensions/_shared/agy-personal-contract.ts",
     "extensions/_shared/agy-primary-route.ts",
     "extensions/_shared/async-completion-route.ts",

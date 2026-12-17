@@ -1,31 +1,8 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
+import { realpathSync } from "node:fs";
+import { readAgyLoginConfig } from "../_shared/agy-accounts.js";
+export { readAgyLoginConfig } from "../_shared/agy-accounts.js";
 import { inspectManagedPersonalAgyLiveSource } from "./agy-personal.js";
-
-/** Read only the operator's Pi login profile. Never take a path from a project or worker request. */
-export function readAgyLoginConfig(configPath: string): { agy: string; bwrap?: string; credentialSource: string } | undefined {
-  if (process.platform !== "linux") return undefined;
-  let fd: number;
-  try { fd = openSync(configPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
-  try {
-    const file = fstatSync(fd);
-    if (!file.isFile() || file.uid !== process.getuid?.() || file.nlink !== 1 || (file.mode & 0o077) !== 0 || file.size > 8192) {
-      throw new Error("agy-primary.json must be an owner-only ordinary file on Linux.");
-    }
-    const config = JSON.parse(readFileSync(fd, "utf8"));
-    if (config?.version !== 1 || typeof config.agy !== "string" || !path.isAbsolute(config.agy) ||
-        typeof config.credentialSource !== "string" || !path.isAbsolute(config.credentialSource) ||
-        (config.bwrap !== undefined && (typeof config.bwrap !== "string" || !path.isAbsolute(config.bwrap))) ||
-        Object.keys(config).some(key => !["version", "agy", "credentialSource", "bwrap"].includes(key))) {
-      throw new Error("agy-primary.json needs version 1 and exact absolute agy and dedicated credentialSource paths.");
-    }
-    return config;
-  } finally { closeSync(fd); }
-}
 
 export function workerAgyLogin(agentDir: string) {
   const config = readAgyLoginConfig(path.join(agentDir, "agy-primary.json"));
@@ -34,4 +11,19 @@ export function workerAgyLogin(agentDir: string) {
     throw new Error("Worker agy requires a dedicated /agy:login enrollment.");
   }
   return inspectManagedPersonalAgyLiveSource(config.credentialSource);
+}
+
+// The host provider and worker extension can be loaded by separate Jiti instances.
+// Only the enrollment fingerprint crosses that boundary, never login material.
+const key = Symbol.for("@akoumjian/pi-tools/agy-session-enrollment/v1");
+const bindings = ((globalThis as typeof globalThis & { [key]?: Map<string, string> })[key] ??= new Map<string, string>());
+
+export function bindWorkerAgySession(sessionId: string, identity: string | undefined) {
+  if (identity) bindings.set(sessionId, identity);
+  else bindings.delete(sessionId);
+}
+
+export function assertWorkerAgySession(sessionId: string, identity: string, previous?: string) {
+  if (bindings.get(sessionId) !== identity) throw new Error("The active agy account changed. Refresh the account in this Pi window before launching.");
+  if (previous !== undefined && previous !== identity) throw new Error("Switch back to the original agy account before resuming this worker.");
 }

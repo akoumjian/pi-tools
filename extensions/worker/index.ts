@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { Text, stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { defineTool, getAgentDir, type AgentToolResult, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { workerAgyLogin } from "./agy-primary-settings.js";
+import { assertWorkerAgySession, workerAgyLogin } from "./agy-primary-settings.js";
 import { AGY_PRIMARY_PROVIDER, assertManagedAgyPrimaryRoute, offersAgyRoute } from "../_shared/agy-primary-route.js";
 import { resolveExtensionModel, assertChildAgentRouteAllowed, parseModelThinkingPair } from "../_shared/model-spec.js";
 import { throwIfAborted } from "../_shared/cancellation.js";
@@ -616,6 +616,12 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     const request = input.request;
     const previousRun = !input.newWorker ? getWorkerRun(getRegistry(), input.workerId, getWorker(getRegistry(), input.workerId)?.latestRunId ?? "") : undefined;
     const previousRuntime = previousRun?.runtime as RunRuntime | undefined;
+    if (primary && !trial && personalAgy && isLiveRuntime(personalAgy)) {
+      const prior = previousRuntime?.personalAgy;
+      if (!input.newWorker && (!prior || !isLiveRuntime(prior))) throw new Error("Cannot verify the retained agy account for this worker.");
+      assertWorkerAgySession(input.context.sessionManager.getSessionId(), personalAgy.source.identitySha256,
+        prior && isLiveRuntime(prior) ? prior.source.identitySha256 : undefined);
+    }
     if (previousRuntime?.releaseOrdinal !== undefined && sandbox.releaseOrdinal < previousRuntime.releaseOrdinal) throw new Error(`Worker runtime downgrade refused: release ${sandbox.releaseOrdinal} is older than retained release ${previousRuntime.releaseOrdinal}.`);
     const legacyRuntimeTransition = Boolean(previousRun && (!previousRuntime || previousRuntime.version !== 4));
     const runtimeChanged = Boolean(previousRuntime?.runtimeFingerprint && previousRuntime.runtimeFingerprint !== runtimeFingerprint);

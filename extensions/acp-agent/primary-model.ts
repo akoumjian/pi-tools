@@ -79,6 +79,7 @@ export type AgyPrimaryProjection = { readonly systemPrompt: string; readonly too
 
 export type AgyPrimaryOptions = {
   combinations: readonly AgyPrimaryCombination[];
+  verifyEnrollment?(): void;
   /** Exact operator-scoped names; their declarations come from the current Pi request. Default: no tools. */
   tools?: readonly string[] | "active";
   /** Install Pi's final system prompt as the custom agent's instructions, not as a user message. */
@@ -237,6 +238,7 @@ export class AgyPrimaryRuntime {
     let turn: PrimaryTurn | undefined;
     let ownsTurn = false;
     try {
+      this.options.verifyEnrollment?.();
       const combination = this.options.combinations.find((entry) => entry.id === model.id);
       if (!combination || !isAgyPrimaryModel(model)) throw new AgyPrimaryRefusal("model is not a verified agy primary model.");
       const piSessionId = options?.sessionId;
@@ -310,6 +312,7 @@ export class AgyPrimaryRuntime {
       }
       const session = await untilAborted(starting, signal, "the turn was aborted before agy was ready.");
       await session.confirm(combination.acpModel, thought, signal);
+      this.options.verifyEnrollment?.();
       initial.start(thought);
       let delivered = false;
       let stopReason: string;

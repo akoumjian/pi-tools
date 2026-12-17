@@ -1,5 +1,6 @@
 import { geminiCombination, validateAgyPrimaryCombinations, type AgyPrimaryCombination } from "./primary-model.js";
-import { readAgyLoginConfig } from "../worker/agy-primary-settings.js";
+import { checkAccountName, DEFAULT_AGY_ACCOUNT, readAgyAccounts, selectAgyAccount } from "../_shared/agy-accounts.js";
+import { bindWorkerAgySession } from "../worker/agy-primary-settings.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -20,19 +21,28 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
   let enrolled: ReturnType<typeof sealedHost>;
   let sealRejected = false;
   let catalogUnavailable = false;
-  const cache = path.join(agentDir, "agy-models.json");
   let sessionEpoch = 0;
-  async function load(force: boolean, ctx?: ExtensionCommandContext) {
+  let currentSessionId: string | undefined;
+  function bind() {
+    if (currentSessionId) bindWorkerAgySession(currentSessionId, enrolled?.identity);
+  }
+  async function load(force: boolean, ctx?: ExtensionCommandContext, target?: string) {
     const epoch = sessionEpoch;
-    const host = enrolled ??= sealedHost(configPath);
-    if (!host) return false;
+    const state = readAgyAccounts(configPath);
+    if (!target && enrolled && enrolled.name !== state.active) throw new Error("Account changed in another window.");
+    const name = target ?? state.active;
+    if (!name) return false;
+    const host = sealedHost(configPath, name);
+    if (!host) throw new Error("Missing account.");
+    const cache = path.join(agentDir, name === DEFAULT_AGY_ACCOUNT ? "agy-models.json" : `agy-models.${name}.json`);
     const offline = process.env.PI_OFFLINE === "1" || process.argv.includes("--offline");
     let models = force ? undefined : readCatalog(cache, host.identity);
     if (!models) {
-      if (!force && offline) throw new Error("No cached agy catalog in offline mode.");
+      if (!force && offline) { catalogUnavailable = true; throw new Error("No cached agy catalog in offline mode."); }
       ctx?.ui.notify("Checking available Gemini models with agy…", "info");
-      models = await discoverLocalAgy(host.input());
-      host.input(); // revalidate the same enrollment before publishing
+      try { models = await discoverLocalAgy(host.verify()); }
+      catch (error) { catalogUnavailable = true; throw error; }
+      host.verify();
       if (ctx && (epoch !== sessionEpoch || !ctx.isIdle())) throw new Error("Pi became busy during discovery.");
       try { saveCatalog(cache, host.identity, models); }
       catch {
@@ -40,15 +50,21 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
         if (ctx?.hasUI) ctx.ui.notify(message, "warning"); else process.stderr.write(`${message}\n`);
       }
     }
-    if (update) update(models);
+    if (target && target !== state.active) selectAgyAccount(configPath, state.active, target);
+    host.input();
+    if (update) await update(models, enrolled?.identity === host.identity ? undefined : host.input);
     else update = registerLocalAgyPrimary(api, host.input, models, ctx);
+    enrolled = host;
+    bind();
     catalogUnavailable = false;
     sealRejected = false;
     return true;
   }
   try { await load(false); }
-  catch { if (enrolled) catalogUnavailable = true; else sealRejected = true; }
+  catch { sealRejected = !catalogUnavailable; }
   api.on("session_start", (_event, ctx) => {
+    currentSessionId = ctx.sessionManager.getSessionId();
+    bind();
     if (catalogUnavailable) {
       const text = "agy catalog unavailable. Run /agy:refresh while connected to discover your models.";
       if (ctx.hasUI) ctx.ui.notify(text, "warning"); else process.stderr.write(`${text}\n`);
@@ -58,7 +74,11 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
     else process.stderr.write("Warning: Pi rejected the saved agy profile. Check the selected model; Pi may use another available provider.\n");
   });
   let signingIn = false;
-  api.on("session_shutdown", () => { sessionEpoch++; });
+  api.on("session_shutdown", () => {
+    sessionEpoch++;
+    if (currentSessionId) bindWorkerAgySession(currentSessionId, undefined);
+    currentSessionId = undefined;
+  });
   api.registerCommand("agy:refresh", {
     description: "Refresh Gemini models and thinking levels from Antigravity without sending a prompt",
     async handler(_args, ctx) {
@@ -66,53 +86,95 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
       signingIn = true;
       try {
         ctx.ui.notify(await load(true, ctx) ? "agy models refreshed. Use /model → All or /scoped-models." : "Run /agy:login first.", "info");
-      } catch { ctx.ui.notify("agy discovery failed. Check connectivity and the saved enrollment. No prompt sent.", "error"); }
+      } catch { ctx.ui.notify("Could not refresh. Check /agy:accounts and connectivity. No prompt sent.", "error"); }
       finally { signingIn = false; }
     }
   });
-  api.registerCommand("agy:login", {
-    description: "Set up your agy provider using Antigravity's official sign-in",
-    async handler(_args, ctx) {
-      if (ctx.mode !== "tui" || !ctx.hasUI) return;
-      if (update) {
-        ctx.ui.notify("agy is already configured. Use /model to select it.", "info");
+  const commands = {
+    accounts: "Manage saved Antigravity accounts",
+    login: "Add a dedicated Antigravity login, or choose a saved account",
+    switch: "Switch to a saved Antigravity account",
+    logout: "Disconnect agy locally without deleting saved logins"
+  } as const;
+  type Action = keyof typeof commands;
+  async function manage(action: Action, args: string, ctx: ExtensionCommandContext) {
+    if (ctx.mode !== "tui" || !ctx.hasUI) return;
+    if (!ctx.isIdle() || signingIn) return ctx.ui.notify("Wait until Pi is idle.", "warning");
+    const epoch = sessionEpoch;
+    signingIn = true;
+    try {
+      const state = readAgyAccounts(configPath);
+      const names = Object.keys(state.accounts).sort();
+      let name = args.trim();
+      if (name) {
+        try { checkAccountName(name); }
+        catch { return ctx.ui.notify("Use a short lowercase label like personal or work (letters, digits, - and _).", "warning"); }
+      }
+      if (action === "accounts" && name) return ctx.ui.notify("Use /agy:switch <label> to select an account.", "warning");
+      if (action === "accounts" || (action === "login" && !name && names.length)) {
+        const add = "Add account…", logout = "Disconnect active account";
+        const selected = await ctx.ui.select(`Antigravity · active: ${state.active ?? "none"}`, [...names, add, ...(state.active ? [logout] : [])]);
+        if (!selected) return;
+        if (selected === add) {
+          name = (await ctx.ui.input("Account label", "personal or work"))?.trim() ?? "";
+          if (!name) return;
+          try { checkAccountName(name); }
+          catch { return ctx.ui.notify("Invalid account label.", "warning"); }
+          action = "login";
+        } else if (selected === logout) { action = "logout"; name = ""; }
+        else { action = "switch"; name = selected; }
+      }
+      if (action === "logout") {
+        if (!state.active || (name && name !== state.active)) return ctx.ui.notify("That account is not active.", "info");
+        if (!await ctx.ui.confirm(`Disconnect ${state.active} from Pi?`, "Saved logins are retained. This does not revoke Google access or stop running workers.")) return;
+        if (sessionEpoch !== epoch || !ctx.isIdle()) return;
+        selectAgyAccount(configPath, state.active, null);
+        enrolled = undefined;
+        bind();
+        if (update) await update([]);
+        ctx.ui.notify("agy disconnected. Use /agy:switch to reconnect a saved account.", "info");
         return;
       }
-      if (!ctx.isIdle() || signingIn) {
-        ctx.ui.notify("Wait until Pi is idle before running /agy:login.", "warning");
+      if (action === "switch" && !name) {
+        if (!names.length) return ctx.ui.notify("No saved accounts. Use /agy:login first.", "info");
+        name = await ctx.ui.select(`Switch agy · active: ${state.active ?? "none"}`, names) ?? "";
+        if (!name) return;
+      }
+      name ||= DEFAULT_AGY_ACCOUNT;
+      const exists = Object.hasOwn(state.accounts, name);
+      if (!exists && action === "switch") return ctx.ui.notify("Unknown account. Use /agy:accounts.", "warning");
+      if (name === state.active && enrolled?.name === name) return ctx.ui.notify(`agy: ${name} is already active.`, "info");
+      if (!exists && (name !== DEFAULT_AGY_ACCOUNT || names.length > 0)) {
+        if (!await ctx.ui.confirm(`Add agy account ${name}?`, "Use an authorized account. Selected workers can read this login. A label does not enable Enterprise SSO or enforce billing limits.")) return;
+      }
+      if (sessionEpoch !== epoch || !ctx.isIdle()) return;
+      if (!exists && !await runStockEnrollment(ctx, agentDir, name)) {
+        ctx.ui.notify("agy sign-in stopped or did not complete. No existing configuration was replaced.", "warning");
         return;
       }
-      const epoch = sessionEpoch;
-      signingIn = true;
-      try {
-        // A valid seal may already exist if the terminal returned while Pi became busy.
-        if (!lstatSync(configPath, { throwIfNoEntry: false }) && !await runStockEnrollment(ctx, agentDir)) {
-          ctx.ui.notify("agy sign-in stopped or did not complete. No existing configuration was replaced.", "warning");
+      if (sessionEpoch !== epoch || !ctx.isIdle()) return;
+      const latest = readAgyAccounts(configPath);
+      if (!Object.hasOwn(latest.accounts, name)) throw new Error("Account was not saved.");
+      if (latest.active !== name || (enrolled && enrolled.name !== name)) {
+        if (!await ctx.ui.confirm(`Switch agy to ${name}?`, "This changes the account for new workers and Pi sessions. The next agy turn can send this conversation to that account. Use a fresh session to keep histories separate.")) {
+          if (!exists) ctx.ui.notify(`Saved ${name} without switching.`, "info");
           return;
         }
-        if (epoch !== sessionEpoch) return;
-        if (!ctx.isIdle()) {
-          ctx.ui.notify("When Pi is idle, run /agy:login again to load the saved configuration. Do not sign in again.", "info");
-          return;
-        }
-        const registered = await load(true, ctx);
-        sealRejected = false;
-        ctx.ui.notify(registered ? "agy is ready. Use /model → All or /scoped-models to select it." : "Sign-in did not publish an agy configuration.", registered ? "info" : "warning");
-      } catch {
-        if (enrolled) {
-          ctx.ui.notify("Login saved but model discovery failed. Retry /agy:refresh, not sign-in.", "warning");
-          return;
-        }
-        sealRejected = true;
-        ctx.ui.notify("Pi rejected the saved agy profile. Check that agy and Bubblewrap match the required versions and that agy-primary.json and its seal are private and intact. See the agy enrollment recovery instructions before retrying. Nothing was overwritten.", "error");
-      } finally {
-        signingIn = false;
       }
-    }
-  });
+      if (sessionEpoch !== epoch || !ctx.isIdle()) return;
+      if (readAgyAccounts(configPath).active !== latest.active) return ctx.ui.notify("Account changed in another window. Reopen /agy:accounts.", "warning");
+      await load(!exists, ctx, name);
+      ctx.ui.notify(`agy: ${name} active. Use /model → All or /scoped-models.`, "info");
+    } catch {
+      ctx.ui.notify("Could not update agy accounts. Check the saved profile and connectivity. Use /agy:accounts to check what was saved.", "error");
+    } finally { signingIn = false; }
+  }
+  for (const action of Object.keys(commands) as Action[]) {
+    api.registerCommand(`agy:${action}`, { description: commands[action], handler: (args, ctx) => manage(action, args, ctx) });
+  }
 }
 
-async function runStockEnrollment(ctx: ExtensionCommandContext, agentDir: string): Promise<boolean> {
+async function runStockEnrollment(ctx: ExtensionCommandContext, agentDir: string, name: string): Promise<boolean> {
   return ctx.ui.custom<boolean>((tui, _theme, _keys, done) => {
     setImmediate(() => {
       void (async () => {
@@ -125,7 +187,7 @@ async function runStockEnrollment(ctx: ExtensionCommandContext, agentDir: string
         try {
           tui.stop();
           const entry = fileURLToPath(new URL("../../scripts/agy-provider-login.mjs", import.meta.url));
-          const child = spawn(process.execPath, [entry, agentDir], {
+          const child = spawn(process.execPath, [entry, agentDir, "/usr/local/bin/agy", "/usr/bin/bwrap", name], {
             cwd: ctx.cwd, stdio: "inherit",
             env: { PATH: "/usr/bin:/bin", TERM: process.env.TERM ?? "xterm-256color" }
           });
@@ -149,8 +211,8 @@ async function runStockEnrollment(ctx: ExtensionCommandContext, agentDir: string
   }, { blocked: { kind: "auth", message: "Official Antigravity sign-in" } });
 }
 
-function sealedHost(configPath: string) {
-  const config = readAgyLoginConfig(configPath);
+function sealedHost(configPath: string, name: string) {
+  const config = readAgyAccounts(configPath).accounts[name];
   if (!config) return undefined;
   const agy = realpathSync(config.agy);
   const before = verifyStockAgy(agy);
@@ -166,7 +228,7 @@ function sealedHost(configPath: string) {
     login: { keyring: path.join(source.root, "keyring"), cliSeed: path.join(source.root, "antigravity-cli"),
       ...(path.dirname(source.root) === realpathSync(path.dirname(configPath)) && /^agy-login\.[a-zA-Z0-9]{6}$/.test(path.basename(source.root)) ? { enrolledRoot: source.root } : {}) }
   };
-  const input = () => {
+  const verify = () => {
     const now = lstatSync(agy);
     if (!now.isFile() || now.dev !== before.dev || now.ino !== before.ino || now.mode !== before.mode || now.size !== before.size || now.ctimeMs !== before.ctimeMs) {
       throw new Error("The verified agy executable changed; restart Pi to verify it again.");
@@ -176,13 +238,17 @@ function sealedHost(configPath: string) {
         currentLauncher.mode !== launcher.mode || currentLauncher.ctimeMs !== launcher.ctimeMs) {
       throw new Error("The selected Bubblewrap executable changed; restart Pi to verify it again.");
     }
-    if (readAgyLoginConfig(configPath)?.credentialSource !== config.credentialSource ||
+    if (readAgyAccounts(configPath).accounts[name]?.credentialSource !== config.credentialSource ||
         inspectManagedPersonalAgyLiveSource(source.root).identitySha256 !== source.identitySha256) {
       throw new Error("The dedicated agy source changed after admission; restart Pi to verify it again.");
     }
     return runtime;
   };
-  return { input, identity: source.identitySha256 };
+  const input = () => {
+    if (readAgyAccounts(configPath).active !== name) throw new Error("agy account changed. Use /agy:accounts before continuing.");
+    return verify();
+  };
+  return { name, verify, input, identity: source.identitySha256 };
 }
 
 export function readCatalog(file: string, identity: string): AgyPrimaryCombination[] | undefined {

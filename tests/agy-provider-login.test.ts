@@ -1,3 +1,5 @@
+import { readAgyAccounts, readAgyLoginConfig, selectAgyAccount } from "../extensions/_shared/agy-accounts.js";
+import { assertWorkerAgySession, bindWorkerAgySession } from "../extensions/worker/agy-primary-settings.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -10,7 +12,7 @@ import { pathToFileURL } from "node:url";
 
 const entry = path.resolve("scripts/agy-provider-login.mjs");
 const { sealAgyProviderLogin, waitForEnrollmentExit } = await import(pathToFileURL(entry).href) as {
-  sealAgyProviderLogin(agentDir: string, work: string, agy: string, bwrap: string): string;
+  sealAgyProviderLogin(agentDir: string, work: string, agy: string, bwrap: string, name?: string): string;
   waitForEnrollmentExit(child: ChildProcess): Promise<[number | null, NodeJS.Signals | null]>;
 };
 
@@ -42,7 +44,7 @@ test("official enrollment sealing publishes only a private reference and never r
     assert.equal((await lstat(agent)).mode & 0o777, 0o775);
     assert.equal((await lstat(source)).mode & 0o777, 0o700);
     assert.equal((await lstat(config)).mode & 0o777, 0o600);
-    assert.deepEqual(JSON.parse(await readFile(config, "utf8")), { version: 1, agy: "/example/agy", bwrap: "/example/bwrap", credentialSource: source });
+    assert.deepEqual(readAgyLoginConfig(config), { version: 1, agy: "/example/agy", bwrap: "/example/bwrap", credentialSource: source });
     assert.deepEqual(await readdir(path.join(source, "antigravity-cli")), ["state.json"]);
     assert.equal((await lstat(path.join(source, "keyring/login.keyring"))).mode & 0o777, 0o400);
     assert.throws(() => sealAgyProviderLogin(agent, work, "/example/agy", "/example/bwrap"), /not replaced/);
@@ -113,4 +115,44 @@ test("empty CLI state and non-interactive invocation enroll nothing", async () =
     assert.equal(child.status, 1, child.stderr);
     assert.deepEqual(await readdir(agent), []);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+
+test("a legacy login remains personal, adding work never redirects it, and logout is reversible", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "agy-named-"));
+  try {
+    const { agent, work, cli } = await fixture(root);
+    await writeFile(path.join(cli, "state.json"), "{}", { mode: 0o400 });
+    const file = path.join(agent, "agy-primary.json");
+    const old = { version: 1, agy: "/example/agy", credentialSource: "/synthetic/original" };
+    await writeFile(file, JSON.stringify(old), { mode: 0o600 });
+    assert.equal(readAgyAccounts(file).active, "personal");
+    assert.equal(await readFile(file, "utf8"), JSON.stringify(old));
+    const add = (name: string) => sealAgyProviderLogin(agent, work, "/example/agy", "/example/bwrap", name);
+    for (const invalid of ["../work", "__proto__", "constructor", "foo@email.org", "", "a".repeat(33)]) assert.throws(() => add(invalid));
+    const second = add("work");
+    assert.deepEqual(readAgyLoginConfig(file), old);
+    assert.throws(() => add("work"), /not replaced/);
+    assert.throws(() => selectAgyAccount(file, "personal", "missing"));
+    selectAgyAccount(file, "personal", "work");
+    assert.equal(readAgyLoginConfig(file)?.credentialSource, second);
+    assert.throws(() => selectAgyAccount(file, "personal", null), /another window/);
+    selectAgyAccount(file, "work", null);
+    assert.equal(readAgyLoginConfig(file), undefined);
+    assert.deepEqual(Object.keys(readAgyAccounts(file).accounts), ["personal", "work"]);
+    selectAgyAccount(file, null, "personal");
+    assert.deepEqual(readAgyLoginConfig(file), old);
+    assert.equal((await lstat(file)).mode & 0o777, 0o600);
+    assert.doesNotMatch(await readFile(file, "utf8"), /synthetic-keyring|synthetic-unlock/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("worker sessions cannot silently cross agy enrollments", () => {
+  bindWorkerAgySession("session", "first");
+  assertWorkerAgySession("session", "first", "first");
+  assert.throws(() => assertWorkerAgySession("session", "second"), /changed/);
+  bindWorkerAgySession("session", "second");
+  assert.throws(() => assertWorkerAgySession("session", "second", "first"), /original/);
+  bindWorkerAgySession("session", undefined);
+  assert.throws(() => assertWorkerAgySession("session", "second"), /changed/);
 });
