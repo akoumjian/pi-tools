@@ -1,3 +1,5 @@
+import { offersAgyRoute } from "../extensions/_shared/agy-primary-route.js";
+import { readCatalog, saveCatalog } from "../extensions/acp-agent/primary-host.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -28,7 +30,7 @@ import {
 import { Type } from "typebox";
 import {
   AGY_PRIMARY_NO_PI_CREDENTIAL,
-  agyPrimaryProviderConfig,
+  agyPrimaryProviderConfig, discoverAgyCatalog, geminiCombination,
   registerAgyPrimaryModel,
   AgyPrimaryRuntime,
   type AgyPrimaryCombination
@@ -707,5 +709,49 @@ test("seam probe: a provider-emitted tool call reaches a model-only tool through
       assert.ok(result, "the provider's next request carries Pi's tool result");
       assert.equal(session.messages.at(-1)?.role, "assistant");
     } finally { session.dispose(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+
+test("ACP catalog discovery uses per-model levels without inference and caches only for this seal", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "catalog-"));
+  const log = path.join(root, "agent.log"), cache = path.join(root, "cache.json");
+  const ids = ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"];
+  const levels = [["low", "medium"], ["high", "xhigh"], ["high"]];
+  const scenario = { model: { current: ids[0], options: [...ids, "claude-test", "gemini-../bad"] },
+    thought: { current: "low", options: levels[0] }, levelsByModel: Object.fromEntries(ids.map((id, i) => [id, levels[i]])) };
+  let cleaned = 0;
+  const launch = { command: process.execPath, args: [fakeAgy], cwd: root, env: { PATH: process.env.PATH, PRIMARY_FAKE_AGY_LOG: log,
+    PRIMARY_FAKE_AGY_SCENARIO: JSON.stringify(scenario) }, async cleanup() { cleaned++; } };
+  try {
+    const models = await discoverAgyCatalog(launch);
+    assert.deepEqual(models, ids.map((id, i) => geminiCombination(id, levels[i]!)));
+    assert.equal(cleaned, 1);
+    const h = await harness(scenario, { combinations: models });
+    try {
+      assert.equal(h.session.model?.provider, "alt");
+      const neon = h.agy("gemini-4-neon");
+      assert.ok(offersAgyRoute([neon], "agy/gemini-4-neon:high"));
+      assert.ok(!offersAgyRoute([neon], "agy/gemini-4-neon:low"));
+      assert.ok(!offersAgyRoute([neon], "agy/gemini-4-carbon:high"));
+      await h.session.setModel(neon);
+      h.session.setThinkingLevel("high");
+      await h.session.prompt("synthetic neon selection");
+      assert.equal(h.lastAssistant().stopReason, "stop");
+      assert.equal((await h.log()).find(row => row.event === "prompt-config")?.model, "gemini-4-neon");
+      assert.equal(h.altCalls.length, 0);
+    } finally { await h.close(); }
+    saveCatalog(cache, "first", models);
+    assert.deepEqual(readCatalog(cache, "first"), models);
+    assert.equal(readCatalog(cache, "second"), undefined);
+    const saved = JSON.parse(await readFile(cache, "utf8"));
+    await writeFile(cache, JSON.stringify({ ...saved, at: 0 }));
+    assert.equal(readCatalog(cache, "first"), undefined);
+    await writeFile(cache, JSON.stringify({ ...saved, models: [{ id: "gemini-4-neon", levels: ["invented"] }] }));
+    assert.equal(readCatalog(cache, "first"), undefined);
+    launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify({ ...scenario, model: { ...scenario.model, confirm: false } });
+    await assert.rejects(discoverAgyCatalog(launch), /unconfirmed discovery/);
+    assert.equal(cleaned, 2);
+    assert.doesNotMatch(await readFile(log, "utf8"), /session\/prompt|prompt-config/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

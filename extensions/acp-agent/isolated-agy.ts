@@ -131,7 +131,7 @@ export async function prepareIsolatedAgyLaunch(input: {
   catalog: string[];
   processToken: string;
   /** Explicit host demo only. Network remains unshared; the private socket is the sole egress. */
-  localEgress?: { socket: string; adapter: string; cliSeed?: string };
+  localEgress?: { socket: string; adapter: string; cliSeed?: string; enrolledRoot?: string };
   /** Full-profile host adapter only: Pi's final system message, already rendered for a regular provider. */
   systemPrompt?: string;
 }): Promise<IsolatedAgyLaunch> {
@@ -169,8 +169,8 @@ export async function prepareIsolatedAgyLaunch(input: {
   }
   if (config.dedicatedCliStateDir !== undefined && !sandboxNetwork) throw new Error("Dedicated agy CLI state is only allowed for the personal Sandbox trial.");
   const local = input.localEgress;
-  if (profile && (sandboxNetwork || config.model !== "gemini-4-hydrogen")) throw new Error("Profile projection requires the local Hydrogen route.");
-  if (local && (sandboxNetwork || config.model !== "gemini-4-hydrogen" || (!profile && [...input.catalog].sort().join(",") !== "read_many,write_scratch") ||
+  if (profile && (sandboxNetwork || config.model !== undefined)) throw new Error("Profile models are selected through ACP only.");
+  if (local && (sandboxNetwork || (!profile && config.model !== "gemini-4-hydrogen") || (!profile && [...input.catalog].sort().join(",") !== "read_many,write_scratch") ||
     !!local.cliSeed !== !!config.dedicatedKeyringDir)) throw new Error("Local agy requires the exact Hydrogen scratch catalog and paired read-only seed inputs, or no auth.");
 
   // Prerequisites fail closed before anything is spawned.
@@ -189,7 +189,18 @@ export async function prepareIsolatedAgyLaunch(input: {
   const noAncestor = [workspace, home, tempRoot, ...bridgePaths, ...SANDBOX_MOUNTS];
   const noDescendant = [workspace, home, ...bridgePaths, ...SANDBOX_PRIVATE];
   const keyring = config.dedicatedKeyringDir === undefined ? undefined : await requireCanonical(config.dedicatedKeyringDir, "dedicated keyring input directory", "directory");
-  if (keyring && (noAncestor.some((candidate) => isWithin(candidate, keyring)) || noDescendant.some((candidate) => isWithin(keyring, candidate)))) {
+  // Only a verified, paired enrollment may reside under the user's Pi directory.
+  // Keep the home prohibition for every other input, including runtime mounts.
+  const enrolled = local?.enrolledRoot;
+  if (enrolled !== undefined && (!profile || !/^agy-login\.[a-zA-Z0-9]{6}$/.test(path.basename(enrolled)) ||
+      keyring !== path.join(enrolled, "keyring") || local?.cliSeed !== path.join(enrolled, "antigravity-cli"))) {
+    throw new Error("Invalid dedicated Pi enrollment paths.");
+  }
+  const blocksLogin = (candidate: string, inputPath: string) => {
+    if (enrolled && (candidate === home || candidate === "/home") && candidate !== workspace) return false;
+    return isWithin(inputPath, candidate);
+  };
+  if (keyring && (noAncestor.some((candidate) => isWithin(candidate, keyring)) || noDescendant.some((candidate) => blocksLogin(candidate, keyring)))) {
     throw new Error("Dedicated agy keyring input directory overlaps Pi or private runtime data.");
   }
   if (keyring) {
@@ -215,7 +226,7 @@ export async function prepareIsolatedAgyLaunch(input: {
   if (cliSeed) {
     const attrs = await lstat(cliSeed);
     if (path.basename(cliSeed) !== "antigravity-cli" || attrs.uid !== process.getuid?.() || (attrs.mode & 0o077) !== 0 ||
-        noAncestor.some((candidate) => isWithin(candidate, cliSeed)) || noDescendant.some((candidate) => isWithin(cliSeed, candidate))) {
+        noAncestor.some((candidate) => isWithin(candidate, cliSeed)) || noDescendant.some((candidate) => blocksLogin(candidate, cliSeed))) {
       throw new Error("Local agy CLI seed must be a private dedicated tree outside Pi and the bridge.");
     }
     noAncestor.push(cliSeed);

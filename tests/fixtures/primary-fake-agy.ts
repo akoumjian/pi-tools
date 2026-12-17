@@ -32,6 +32,7 @@ type Scenario = {
   initializeMode?: "normal" | "silent";
   /** Replace an offered list after a set (the current value stays as set). */
   modelOfferAfterModelSet?: string[];
+  levelsByModel?: Record<string, string[]>;
   thoughtOfferAfterThoughtSet?: string[];
   modelOfferAfterThoughtSet?: string[];
 };
@@ -108,6 +109,7 @@ async function handle(method: string, params: Json): Promise<Json> {
   if (method === "session/set_config_option") {
     if (scenario.model && params.configId === (scenario.model.id ?? "agy-model")) {
       if (scenario.model.confirm !== false) state.model = params.value;
+      if (scenario.levelsByModel?.[params.value]) state.thoughtOptions = scenario.levelsByModel[params.value]!;
       if (scenario.modelOfferAfterModelSet) state.modelOptions = scenario.modelOfferAfterModelSet;
     } else if (scenario.thought && (params.configId === (scenario.thought.id ?? "agy-thinking") || params.configId === "agy-thinking-2")) {
       if (scenario.thought.confirm !== false) state.thought = params.value;

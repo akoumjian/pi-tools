@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Text, stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { defineTool, getAgentDir, type AgentToolResult, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { workerAgyLogin } from "./agy-primary-settings.js";
-import { AGY_PRIMARY_PROVIDER, assertManagedAgyPrimaryRoute } from "../_shared/agy-primary-route.js";
+import { AGY_PRIMARY_PROVIDER, assertManagedAgyPrimaryRoute, offersAgyRoute } from "../_shared/agy-primary-route.js";
 import { resolveExtensionModel, assertChildAgentRouteAllowed, parseModelThinkingPair } from "../_shared/model-spec.js";
 import { throwIfAborted } from "../_shared/cancellation.js";
 import { claimRoutedAsyncCompletion, type RoutedAsyncCompletionClaim } from "../_shared/async-completion-route.js";
@@ -738,7 +738,9 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
         if (worker.role !== "work") throw new Error("Personal agy mode is only admitted for work runs.");
         const admitted = item.runtime.personalAgy;
         item.runtime.personalAgy = await launchSideEffect(item.workerId, item.runId, nonce, () => provisionPersonalAgy(sbx(), item.runtime.sandbox, admitted));
-        record.personalAgy = managedPersonalAgyGuestSelection(item.runtime.personalAgy);
+        const selected = parseWorkerModelSelection(record.modelSelection);
+        record.personalAgy = managedPersonalAgyGuestSelection(item.runtime.personalAgy,
+          selected.provider === AGY_PRIMARY_PROVIDER ? selected.model : undefined);
       }
       writeReadonlyJson(path.join(item.runtime.runDir, "sandbox-created.json"), { version: 2, workerId: item.workerId, runId: item.runId, creationNonce: item.runtime.sandbox.creationNonce, sandboxName: item.runtime.sandbox.sandboxName, sandboxId: item.runtime.sandbox.observedSandboxId, imageReference: item.runtime.sandbox.imageReference, imageDigest: item.runtime.sandbox.imageDigest, imageArchiveSha256: item.runtime.sandbox.imageArchiveSha256, kitReference: item.runtime.sandbox.kitReference, kitSha256: item.runtime.sandbox.kitSha256, sbxVersion: item.runtime.sandbox.sbxVersion, sbxBuildCommit: item.runtime.sandbox.sbxBuildCommit, createEvidenceSha256: item.runtime.sandbox.createEvidenceSha256, inspectEvidenceSha256: item.runtime.sandbox.inspectEvidenceSha256, sbxVersionEvidenceSha256: item.runtime.sandbox.sbxVersionEvidenceSha256, stagedLockSha256: item.runtime.sandbox.stagedLockSha256, runtimeProvenanceSha256: item.runtime.sandbox.runtimeProvenanceSha256, observedRuntimeSha256: item.runtime.sandbox.observedRuntimeSha256, requestedCpu: item.runtime.sandbox.requestedCpu, requestedMemoryGiB: item.runtime.sandbox.requestedMemoryGiB, observedCpu: item.runtime.sandbox.observedCpu, observedMemoryBytes: item.runtime.sandbox.observedMemoryBytes, reviewOverlay: item.runtime.sandbox.reviewOverlay, ...(item.runtime.personalAgy && !isLiveRuntime(item.runtime.personalAgy) ? { personalAgyFixtureSha256: item.runtime.personalAgy.fixtureSha256, personalAgyProvisionEvidenceSha256: item.runtime.personalAgy.provisionEvidenceSha256 } : {}), ...(item.runtime.personalAgy && isLiveRuntime(item.runtime.personalAgy) ? { personalAgyMode: item.runtime.personalAgy.mode, personalAgyReadFixtureSha256: item.runtime.personalAgy.readFixtureSha256, personalAgySourceManifestSha256: item.runtime.personalAgy.source.manifestSha256, personalAgyProvisionGeneration: item.runtime.personalAgy.provisionGeneration, personalAgyProvisionEvidenceSha256: item.runtime.personalAgy.provisionEvidenceSha256 } : {}), observedAt: now().toISOString() });
       assertLaunchClaimOpen(item.workerId, item.runId, nonce);
@@ -1728,6 +1730,11 @@ function resolveModel(role: WorkerRole, explicit: string | undefined, context: E
         // An automatic preference is never consent to use a separate test account.
         if (explicit === undefined && !workerAgyLogin(getAgentDir())) {
           errors.push("No dedicated /agy:login enrollment for this worker.");
+          continue;
+        }
+        if (!offersAgyRoute(context.modelRegistry.getAll(), requested)) {
+          if (explicit !== undefined) throw new Error("Model or thinking level not in the agy catalog. Run /agy:refresh.");
+          errors.push("Model or thinking level not in the agy catalog.");
           continue;
         }
         return requested;

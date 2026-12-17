@@ -448,9 +448,10 @@ test("one Pi enrollment supplies only its sealed source to the exact selected ro
       const generation = randomUUID();
       const provision = managedPersonalAgyLiveProvisionConfig(runtime, sandbox.capabilities.agy, generation);
       assert.equal(provision.uid, role === "review" ? 0 : 1000);
-      const personalAgy = managedPersonalAgyGuestSelection({ ...runtime, provisionGeneration: generation, provisionEvidenceSha256: "9".repeat(64) });
+      const personalAgy = managedPersonalAgyGuestSelection({ ...runtime, provisionGeneration: generation, provisionEvidenceSha256: "9".repeat(64) }, "gemini-4-neon");
       assert.deepEqual(personalAgy.readFiles, []);
-      const record = { role, personalAgy, workerId: WORKER_ID, runId: RUN_ID, modelSelection: "agy/gemini-4-hydrogen:high" } as WorkerLaunchRecord;
+      const record = { role, personalAgy, workerId: WORKER_ID, runId: RUN_ID, modelSelection: "agy/gemini-4-neon:high" } as WorkerLaunchRecord;
+      assert.throws(() => verifiedPersonalAgyEnvironment({ ...record, modelSelection: "agy/gemini-4-carbon:high" }, sandbox), /model mismatch/);
       const env = verifiedPersonalAgyEnvironment(record, sandbox);
       assert.equal(env.includes(l.canary) || env.includes(credentialSource), false);
       assert.throws(() => verifiedPersonalAgyEnvironment({ ...record, role: role === "work" ? "integration" : "work" }, sandbox));
@@ -498,7 +499,7 @@ test("enrolled role provision and activation require only the read-only login mo
       const activate = (overrides: Record<string, string> = {}) => resolveManagedPersonalAgyActivation({ env: { ...env, ...overrides }, modulePath: ADAPTER, layout: adapterLayout, uid });
       assert.equal(activate()?.readFiles.size, 0);
       assert.throws(() => activate({ PI_WORKER_ROLE: role === "work" ? "review" : "work" }), /role mismatch/);
-      assert.throws(() => activate({ PI_WORKER_AGY_PRIMARY_ROUTE: "" }), /exact Hydrogen/);
+      assert.throws(() => activate({ PI_WORKER_AGY_PRIMARY_ROUTE: "" }), /exact Gemini/);
       reverifyManagedPersonalAgyLiveSource(runtime);
     } finally { removeTree(l.root); }
   }

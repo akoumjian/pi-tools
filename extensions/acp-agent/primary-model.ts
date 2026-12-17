@@ -34,7 +34,7 @@ import type { ExtensionAPI, ProviderConfig, ProviderModelConfig } from "@earendi
 import type { AgentToolCallOutcome } from "@earendil-works/pi-agent-core";
 import { startPiMcpBridge, type PiMcpBridge } from "./index.js";
 
-import { AGY_PRIMARY_PROVIDER, AGY_PRIMARY_API as PRIMARY_API, isAgyPrimaryModel } from "../_shared/agy-primary-route.js";
+import { AGY_PRIMARY_PROVIDER, AGY_PRIMARY_API as PRIMARY_API, isAgyPrimaryModel, isGeminiId, AGY_PRIMARY_LEVELS } from "../_shared/agy-primary-route.js";
 export { AGY_PRIMARY_PROVIDER, isAgyPrimaryModel };
 export const AGY_PRIMARY_API = PRIMARY_API as Api;
 /**
@@ -574,6 +574,28 @@ class BlockWriter {
 }
 
 /** One stock `agy acp` process and ACP session per Pi session. Config is confirmed before every prompt. */
+/** No prompt, transcript, MCP bridge or tool grants during discovery. */
+export async function discoverAgyCatalog(launch: AgyPrimaryLaunch, timeout = 30_000): Promise<AgyPrimaryCombination[]> {
+  const signal = AbortSignal.timeout(timeout);
+  let session: AcpPrimarySession | undefined;
+  try {
+    session = await AcpPrimarySession.start(launch, timeout, 2_000);
+    return await session.catalog(signal);
+  } finally {
+    if (session) await session.close();
+    else await launch.cleanup?.();
+  }
+}
+
+export function geminiCombination(id: string, levels: string[]): AgyPrimaryCombination {
+  if (!isGeminiId(id) || !Array.isArray(levels) || levels.some(level => typeof level !== "string" || !Object.hasOwn(AGY_PRIMARY_LEVELS, level)) || new Set(levels).size !== levels.length) {
+    throw new AgyPrimaryRefusal("invalid Gemini catalog entry");
+  }
+  const name = id.split("-").map(word => word[0]!.toUpperCase() + word.slice(1)).join(" ");
+  return { id, name: `agy · ${name}`, acpModel: id, thoughtLevels: Object.fromEntries(levels.map(level => [level, level])),
+    contextWindow: 65_536, maxTokens: 4096 };
+}
+
 class AcpPrimarySession {
   private configOptions: unknown;
   private confirmed: { model: string; thought: string | undefined } | undefined;
@@ -640,11 +662,28 @@ class AcpPrimarySession {
     }
   }
 
-  /**
-   * Select and confirm the exact model and thought level, then recheck both on the final advertised state. Each value
-   * must be offered by exactly one selector before any set (even when it is already current), after its own set, and
-   * again on the final state; a current value that is not offered is never trusted.
-   */
+  async catalog(signal: AbortSignal): Promise<AgyPrimaryCombination[]> {
+    const ids = selector(this.configOptions, "model").values.filter(isGeminiId);
+    if (ids.length > 64 || new Set(ids).size !== ids.length) throw new AgyPrimaryRefusal("ambiguous Gemini catalog");
+    const result: AgyPrimaryCombination[] = [];
+    for (const id of ids) {
+      const model = selector(this.configOptions, "model");
+      if (!model.values.includes(id)) throw new AgyPrimaryRefusal("model catalog changed during discovery");
+      // Thought levels belong to the selected model, not to the account as a whole.
+      if (model.currentValue !== id) await this.set(model.id, id, signal);
+      const active = selector(this.configOptions, "model");
+      if (active.currentValue !== id || !active.values.includes(id)) throw new AgyPrimaryRefusal("unconfirmed discovery model");
+      const thought = selectors(this.configOptions, "thought_level");
+      if (thought.length > 1) throw new AgyPrimaryRefusal("ambiguous thought-level selector");
+      const levels = thought[0]?.values.filter(value => Object.hasOwn(AGY_PRIMARY_LEVELS, value)) ?? [];
+      if (thought.length && !levels.length) continue;
+      result.push(geminiCombination(id, levels));
+    }
+    validateAgyPrimaryCombinations(result);
+    return result;
+  }
+
+  /** Require exact offer membership before changing each selector and recheck the final pair. */
   async confirm(model: string, thought: string | undefined, signal: AbortSignal | undefined): Promise<void> {
     if (this.exited) throw new AgyPrimaryRefusal("agy is no longer running.");
     this.confirmed = undefined;
@@ -656,11 +695,10 @@ class AcpPrimarySession {
       if (phase === "after-set") throw new AgyPrimaryRefusal(`agy stopped offering the verified ${label} ${value} after it was set; refusing to prompt.`);
       throw new AgyPrimaryRefusal(`agy no longer offers the verified ${label} ${value} on its final configuration; refusing to prompt.`);
     };
-    // Membership for both values is established before any set_config_option or prompt.
+    // For a model switch, validate its levels only once its own selector is active.
     let current = offered("model", model, "before");
-    if (thought === undefined) {
-      if (selectors(this.configOptions, "thought_level").length > 0) throw new AgyPrimaryRefusal("agy advertises a thought level for a combination verified without one; refusing an unverified level.");
-    } else {
+    const initialLevels = selectors(this.configOptions, "thought_level");
+    if (thought !== undefined && (current.currentValue === model || initialLevels.some(level => level.currentValue === thought))) {
       offered("thought_level", thought, "before");
     }
     if (current.currentValue !== model) {
@@ -671,7 +709,7 @@ class AcpPrimarySession {
     if (thought === undefined) {
       if (selectors(this.configOptions, "thought_level").length > 0) throw new AgyPrimaryRefusal("agy advertises a thought level for a combination verified without one; refusing an unverified level.");
     } else {
-      let level = offered("thought_level", thought, "after-set");
+      let level = offered("thought_level", thought, "before");
       if (level.currentValue !== thought) {
         await this.set(level.id, thought, signal);
         level = offered("thought_level", thought, "after-set");

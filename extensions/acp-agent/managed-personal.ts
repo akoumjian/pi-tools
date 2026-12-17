@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { createAcpDelegateTool, type AcpAgentProcessConfig } from "./index.js";
 import { registerLocalAgyPrimary } from "./primary-local.js";
-import { isAgyPrimaryModel } from "./primary-model.js";
+import { geminiCombination, isAgyPrimaryModel } from "./primary-model.js";
 import { MANAGED_AGY_PRIMARY_ROUTE_ENV, assertManagedAgyPrimaryRoute } from "../_shared/agy-primary-route.js";
 import {
   MANAGED_PERSONAL_AGY_ADAPTER_PATH,
@@ -81,7 +81,9 @@ export function resolveManagedPersonalAgyActivation(options: {
   if (env.PI_WORKER_HOST_RPC !== "1" || env.PI_WORKER_ID !== selection.workerId || env.PI_WORKER_RUN_ID !== selection.runId) throw new Error("Personal agy selection does not match this exact managed worker run.");
   if ("liveTrial" in selection && isEnrolledAgyIntent(selection.liveTrial)) {
     if (env.PI_WORKER_ROLE !== selection.liveTrial.role) throw new Error("Enrolled agy role mismatch.");
-    assertManagedAgyPrimaryRoute(env[MANAGED_AGY_PRIMARY_ROUTE_ENV] ?? "", env.PI_WORKER_ROLE);
+    const route = env[MANAGED_AGY_PRIMARY_ROUTE_ENV] ?? "";
+    assertManagedAgyPrimaryRoute(route, env.PI_WORKER_ROLE);
+    if (!route.startsWith(`agy/${selection.model}:`)) throw new Error("Enrolled agy model mismatch.");
   } else if (env.PI_WORKER_ROLE !== "work") throw new Error("Personal agy mode is only available to work workers.");
   let provenance: unknown;
   try { provenance = JSON.parse(env.PI_WORKER_RUNTIME_PROVENANCE ?? ""); }
@@ -126,7 +128,7 @@ export function resolveManagedPersonalAgyActivation(options: {
       dedicatedKeyringDir: keyringDir,
       dedicatedCliStateDir: cliStateDir,
       networkMode: "personal-sandbox-trial",
-      model: MANAGED_PERSONAL_AGY_MODEL,
+      model: selection.model,
       startupTimeoutMs: STARTUP_TIMEOUT_MS
     }
   };
@@ -188,6 +190,8 @@ export function registerManagedAgyPrimary(api: ExtensionAPI, route: string, acti
   assertManagedAgyPrimaryRoute(route, process.env.PI_WORKER_ROLE ?? "");
   if (!activation) throw new Error("agy primary requires its attested and provisioned managed login selection.");
   const enrolled = "liveTrial" in activation.selection && isEnrolledAgyIntent(activation.selection.liveTrial);
+  const [id, level] = route.slice("agy/".length).split(":");
+  if (!enrolled && (id !== MANAGED_PERSONAL_AGY_MODEL || !["low", "medium", "high", "xhigh"].includes(level!))) throw new Error("Trial requires exact Hydrogen.");
   if (enrolled) {
     // The normal role extension owns its tool catalog and approval policy.
     api.on("tool_call", (_event, ctx) => {
@@ -213,7 +217,7 @@ export function registerManagedAgyPrimary(api: ExtensionAPI, route: string, acti
       ...(activation.selection.mode === MANAGED_PERSONAL_AGY_LIVE_MODE ? {
         login: { keyring: isolated.dedicatedKeyringDir, cliSeed: isolated.dedicatedCliStateDir }
       } : {}) };
-  });
+  }, [geminiCombination(id!, level === "off" ? [] : [level!])]);
 }
 
 export default function managedPersonalAgyExtension(api: ExtensionAPI): void {

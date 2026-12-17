@@ -240,8 +240,8 @@ export function assertManagedPersonalAgyRunBinding(reference: WorkerSandboxRefer
 }
 
 /** Exact guest selection for the launch manifest, only after verified provisioning evidence exists. */
-export function managedPersonalAgyGuestSelection(runtime: ManagedPersonalAgyAnyRunRuntime): ManagedPersonalAgyGuestSelection {
-  if (isLiveRuntime(runtime)) return managedPersonalAgyLiveGuestSelection(runtime);
+export function managedPersonalAgyGuestSelection(runtime: ManagedPersonalAgyAnyRunRuntime, model?: string): ManagedPersonalAgyGuestSelection {
+  if (isLiveRuntime(runtime)) return managedPersonalAgyLiveGuestSelection(runtime, model);
   assertManagedPersonalAgyRunRuntime(runtime);
   if (!runtime.provisionEvidenceSha256 || !SHA256.test(runtime.provisionEvidenceSha256)) throw new Error("Personal agy selection has no verified guest provisioning evidence.");
   const selection: ManagedPersonalAgyGuestSelection = {
@@ -578,13 +578,13 @@ export async function provisionManagedPersonalAgyLiveAsync(sbxPath: string, refe
   return { ...runtime, provisionGeneration: generation, provisionEvidenceSha256: sha256(Buffer.from(`${JSON.stringify(args)}\n${stdout}\n${stderr}`)) };
 }
 
-export function managedPersonalAgyLiveGuestSelection(runtime: ManagedPersonalAgyLiveRunRuntime): ManagedPersonalAgyLiveGuestSelection {
+export function managedPersonalAgyLiveGuestSelection(runtime: ManagedPersonalAgyLiveRunRuntime, model?: string): ManagedPersonalAgyLiveGuestSelection {
   assertManagedPersonalAgyLiveRunRuntime(runtime);
   if (!runtime.provisionEvidenceSha256 || !SHA256.test(runtime.provisionEvidenceSha256) || typeof runtime.provisionGeneration !== "string") throw new Error("Personal agy live-trial selection has no verified guest provisioning evidence.");
   const selection: ManagedPersonalAgyLiveGuestSelection = {
     version: 1, mode: MANAGED_PERSONAL_AGY_LIVE_MODE, workerId: runtime.workerId, runId: runtime.runId, adapterPath: MANAGED_PERSONAL_AGY_ADAPTER_PATH,
     agy: { path: MANAGED_PERSONAL_AGY_EXECUTABLE, version: MANAGED_PERSONAL_AGY_VERSION, sha256: MANAGED_PERSONAL_AGY_SHA256 },
-    model: MANAGED_PERSONAL_AGY_MODEL, catalog: [...MANAGED_PERSONAL_AGY_CATALOG], keyringDir: MANAGED_PERSONAL_AGY_GUEST_KEYRING, cliStateDir: MANAGED_PERSONAL_AGY_GUEST_CLI_STATE,
+    model: model ?? MANAGED_PERSONAL_AGY_MODEL, catalog: [...MANAGED_PERSONAL_AGY_CATALOG], keyringDir: MANAGED_PERSONAL_AGY_GUEST_KEYRING, cliStateDir: MANAGED_PERSONAL_AGY_GUEST_CLI_STATE,
     readFiles: managedPersonalAgyReadTargets(runtime.readFiles), liveTrial: { ...runtime.liveTrial }, readFixtureSha256: runtime.readFixtureSha256,
     sourceManifestSha256: runtime.source.manifestSha256, provisionGeneration: runtime.provisionGeneration, provisionEvidenceSha256: runtime.provisionEvidenceSha256
   };
