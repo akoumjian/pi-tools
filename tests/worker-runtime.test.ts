@@ -30,6 +30,11 @@ test("review provider exclusion precedes special routing and cannot redirect ret
   assert.deepEqual(independentWorkerCandidates(candidates, "openai-codex"), [agy, opus]);
   assert.deepEqual(independentWorkerCandidates(preferredWorkerModel("review", agy, settings), "agy"), []);
   assert.deepEqual(independentWorkerCandidates(candidates), review);
+  for (const [subject, first, second] of [["openai-codex", agy, opus], ["agy", opus, codex], ["anthropic", agy, codex]]) {
+    assert.deepEqual(independentWorkerCandidates(candidates, subject, first.split("/")[0]), [second, first]);
+    assert.deepEqual(independentWorkerCandidates(candidates, subject, second.split("/")[0]), [first, second]);
+    assert.deepEqual(independentWorkerCandidates(candidates, subject, "retired-provider"), [first, second]);
+  }
 });
 
 test("managed primary route is exact for all roles, and requires provisioned auth without changing other routes", () => {

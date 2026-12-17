@@ -984,10 +984,21 @@ export type WorkerBatchCreateItem =
   | { kind: "resume"; workerId: string; expectedVersion: number; taskIds: string[]; runtime?: Record<string, unknown>; run: WorkerRunRecord };
 export type WorkerReviewLeaseClaim = { subjectWorkerId: string; reviewerWorkerId: string; reviewedRunId: string };
 
+// One cursor per subject provider in the shared runtime registry. Compare the last
+// actual selection, not a preflight attempt count; a stale plan cannot skip a turn.
+export type ReviewRotation = Map<string, { previous: string | undefined; selected: string }>;
+export class ReviewRotationConflict extends Error {}
+
+export function lastReviewProvider(registry: WorkerRegistry, subjectProvider: string): string | undefined {
+  const row = registry.database.prepare("SELECT value FROM registry_meta WHERE key=?").get(`review-provider:${subjectProvider}`);
+  return row?.value as string | undefined;
+}
+
 /** Atomically publishes a fully provisioned independent batch as launchable queued runs. */
 export function createWorkerRunBatch(registry: WorkerRegistry, input: {
   items: WorkerBatchCreateItem[];
   reviewLeases?: WorkerReviewLeaseClaim[];
+  reviewRotation?: ReviewRotation;
   consumedPrepared?: Array<{ preparedId: string; parentSessionFile: string }>;
   authority?: { parentSessionFile: string; runtimeGeneration: number };
   now: string;
@@ -995,6 +1006,13 @@ export function createWorkerRunBatch(registry: WorkerRegistry, input: {
   transaction(registry, () => {
     if (input.authority && !parentRuntimeGenerationMatches(registry, input.authority.parentSessionFile, input.authority.runtimeGeneration))
       throw new Error("Parent runtime was superseded; reload this session to regain worker lifecycle authority.");
+    for (const [subject, cursor] of input.reviewRotation ?? []) {
+      if (lastReviewProvider(registry, subject) !== cursor.previous) {
+        throw new ReviewRotationConflict("Another session queued a review first. Retry the unqueued batch.");
+      }
+      registry.database.prepare("INSERT INTO registry_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .run(`review-provider:${subject}`, cursor.selected);
+    }
     for (const lease of input.reviewLeases ?? []) {
       const result = registry.database.prepare(`UPDATE workers SET reviewed_by_worker_id=?,version=version+1,updated_at=?
         WHERE worker_id=? AND status='idle' AND (reviewed_by_worker_id IS NULL OR reviewed_by_worker_id=?) AND latest_run_id=? AND role IN ('work','integration')`)

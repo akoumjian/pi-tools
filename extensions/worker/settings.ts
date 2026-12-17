@@ -8,6 +8,7 @@ export const WORKER_CONFIG_FILE = "worker-settings.json";
 export type WorkerModelPreferences = Record<WorkerRole, string[]>;
 export type WorkerSettings = {
   modelPreferences: WorkerModelPreferences;
+  reviewSelection: "ordered" | "round-robin";
   configSource: string;
 };
 
@@ -20,14 +21,19 @@ export function readWorkerSettings(settingsPath?: ConfigPath): WorkerSettings {
 
 export function normalizeWorkerSettings(value: unknown, configSource: string): WorkerSettings {
   if (!isRecord(value)) throw new Error(`${configSource} must contain a JSON object.`);
-  const unsupported = Object.keys(value).filter((key) => key !== "modelPreferences");
+  const unsupported = Object.keys(value).filter((key) => key !== "modelPreferences" && key !== "reviewSelection");
   if (unsupported.length) throw new Error(`${configSource} contains unsupported worker setting${unsupported.length === 1 ? "" : "s"}: ${unsupported.join(", ")}.`);
   if (!isRecord(value.modelPreferences)) throw new Error(`${configSource} must define modelPreferences for work, review, and integration.`);
   const roles: WorkerRole[] = ["work", "review", "integration"];
   const preferences = Object.fromEntries(roles.map((role) => [role, normalizeSelections((value.modelPreferences as Record<string, unknown>)[role], role, configSource)])) as WorkerModelPreferences;
   const extraRoles = Object.keys(value.modelPreferences).filter((role) => !roles.includes(role as WorkerRole));
   if (extraRoles.length) throw new Error(`${configSource} modelPreferences contains unsupported roles: ${extraRoles.join(", ")}.`);
-  return { modelPreferences: preferences, configSource };
+  const reviewSelection = value.reviewSelection === undefined ? "ordered" : value.reviewSelection;
+  if (reviewSelection !== "ordered" && reviewSelection !== "round-robin") throw new Error(`${configSource} reviewSelection must be ordered or round-robin.`);
+  if (reviewSelection === "round-robin" && new Set(preferences.review.map(item => item.split("/", 1)[0])).size !== preferences.review.length) {
+    throw new Error(`${configSource} round-robin review requires one route per provider.`);
+  }
+  return { modelPreferences: preferences, reviewSelection, configSource };
 }
 
 export function preferredWorkerModel(role: WorkerRole, explicit?: string, settings = readWorkerSettings()): string[] {
@@ -36,9 +42,12 @@ export function preferredWorkerModel(role: WorkerRole, explicit?: string, settin
 }
 
 /** Apply before any provider-specific dispatch, including retained review selections. */
-export function independentWorkerCandidates(selections: string[], subjectProvider?: string): string[] {
+export function independentWorkerCandidates(selections: string[], subjectProvider?: string, lastReviewer?: string): string[] {
   if (!subjectProvider) return selections;
-  return selections.filter(selection => !selection.startsWith(`${subjectProvider}/`));
+  const independent = selections.filter(selection => !selection.startsWith(`${subjectProvider}/`));
+  if (!lastReviewer) return independent;
+  const next = independent.findIndex(selection => selection.startsWith(`${lastReviewer}/`)) + 1;
+  return [...independent.slice(next), ...independent.slice(0, next)];
 }
 
 function normalizeSelections(value: unknown, role: WorkerRole, source: string): string[] {

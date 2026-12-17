@@ -102,7 +102,7 @@ Repository paths must identify contained Git repositories. Artifact paths may id
 
 ## Review
 
-Only a latest idle work/integration run with worker-submitted outcome `completed` is review-ready. Worker-submitted `needs_input` and `blocked`, and system-settled `failed` and `cancelled`, are not review signals. Review launch chooses the first available configured review selection whose provider differs from the subject provider and fails before launch when no independent provider is available.
+Only a latest idle work/integration run with worker-submitted outcome `completed` is review-ready. Worker-submitted `needs_input` and `blocked`, and system-settled `failed` and `cancelled`, are not review signals. Review launch excludes the subject provider before considering availability and fails before launch when no independent provider is available.
 
 The parent launches a review for every eligible completed result and treats its outcome as advisory evidence. On `request_changes`, the parent resumes the same subject worker with the findings and reviews its next completed run; the default parent-driven workflow stops after that one correction/re-review cycle unless the parent deliberately authorizes another. Review never accepts, applies, publishes, grounds, or closes tasks.
 
@@ -142,15 +142,20 @@ Cancellation preserves workspace/session/evidence. Resume after cancellation inc
 
 ```json
 {
+  "reviewSelection": "round-robin",
   "modelPreferences": {
-    "work": ["openai-codex/gpt-5.6-sol:xhigh", "anthropic/claude-opus-5-5:xhigh"],
-    "review": ["anthropic/claude-opus-5-5:xhigh", "openai-codex/gpt-5.6-sol:xhigh"],
-    "integration": ["openai-codex/gpt-5.6-sol:xhigh", "anthropic/claude-opus-5-5:xhigh"]
+    "work": ["openai-codex/gpt-6.3-astra:high", "agy/gemini-4-neon:high", "anthropic/claude-opus-5-5:xhigh"],
+    "review": ["agy/gemini-4-neon:high", "anthropic/claude-opus-5-5:xhigh", "openai-codex/gpt-6.3-astra:high"],
+    "integration": ["openai-codex/gpt-6.3-astra:high", "agy/gemini-4-neon:high", "anthropic/claude-opus-5-5:xhigh"]
   }
 }
 ```
 
-Fallback is startup-only before worker-visible effects. An explicit work `modelSelection` disables fallback. No package-imposed worker deadline exists.
+`reviewSelection` defaults to `ordered` for existing configs. `round-robin` requires one exact review route per provider. For each subject provider, new reviews start after the last reviewer provider queued in this worker registry, wrapping in configured order. This state is shared by parent sessions and survives restart and worker cleanup. For example, Astra subjects alternate Neon and Opus when both are eligible. Automatic selection skips unavailable routes before dispatch. If an agy offer exists but the active enrollment is missing, unverifiable or mismatched with this Pi window, Pi warns and skips it before planning mounts. Explicit selections and retained resumes fail closed, as do later admission and identity checks. No dispatched inference is replayed. Enabling Neon allows review material to go to the active agy account; confirm authorization before enabling it.
+
+Queueing commits the cursor atomically with the whole batch. Aborted preflight, failed publication and resumes do not advance it; cancellation or failure after queueing does not rewind it. Concurrent new-review batches replan stale selections up to three times. A conflict in a mixed batch or after those retries fails before launch; retry the batch. Resume keeps the original selection and agy enrollment.
+
+Work and integration keep ordered preferences. Fallback is startup-only before worker-visible effects. An explicit work `modelSelection` disables fallback. No package-imposed worker deadline exists.
 
 ## Repository discovery boundaries
 
