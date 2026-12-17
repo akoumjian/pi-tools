@@ -32,6 +32,7 @@ export function registerLocalAgyPrimary(
   api.on("session_shutdown", (_event, ctx) => { workspaces.delete(ctx.sessionManager.getSessionId()); });
   const options: AgyPrimaryOptions = {
     combinations,
+    verifyEnrollment: () => { input(); },
     tools: "active",
     projectSystemPrompt: true,
     startupTimeoutMs: 120_000,
@@ -48,7 +49,17 @@ export function registerLocalAgyPrimary(
     workspaces.set(id, currentSession.cwd);
     primary.admitSession(id);
   }
-  return (next: AgyPrimaryCombination[]) => {
+  return async (next: AgyPrimaryCombination[], replacement?: () => LocalPrimaryInput) => {
+    if (replacement || !next.length) {
+      await primary.dispose();
+      if (replacement) input = replacement;
+      for (const id of workspaces.keys()) primary.admitSession(id);
+    }
+    if (!next.length) {
+      options.combinations = [];
+      api.unregisterProvider(AGY_PRIMARY_PROVIDER);
+      return;
+    }
     const config = agyPrimaryProviderConfig({ ...options, combinations: next }, primary);
     api.registerProvider(AGY_PRIMARY_PROVIDER, config);
     options.combinations = next;

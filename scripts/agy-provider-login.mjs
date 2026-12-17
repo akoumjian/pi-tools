@@ -3,11 +3,12 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { chmodSync, closeSync, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { MANAGED_PERSONAL_AGY_SHA256, MANAGED_PERSONAL_AGY_LIVE_LIMITS } from '../dist/worker-host/extensions/_shared/agy-personal-contract.js';
+import { addAgyAccount, checkAccountName, DEFAULT_AGY_ACCOUNT, readAgyAccounts } from '../dist/worker-host/extensions/_shared/agy-accounts.js';
 import { startLocalEgress } from '../extensions/acp-agent/agy-local-egress.mjs';
 
 // Pi's existing directory may be shared with a trusted group. This exception
@@ -58,10 +59,11 @@ function copyCli(from, to) {
 }
 
 /** Publish only a fresh source reference after official agy exits; never replace existing operator configuration. */
-export function sealAgyProviderLogin(agentDir, work, agy, bwrap) {
+export function sealAgyProviderLogin(agentDir, work, agy, bwrap, name = DEFAULT_AGY_ACCOUNT) {
+  checkAccountName(name);
   checkAgentDirectory(agentDir);
   const config = path.join(agentDir, 'agy-primary.json');
-  if (lstatSync(config, { throwIfNoEntry: false })) throw new Error('Existing agy configuration was not replaced.');
+  if (Object.hasOwn(readAgyAccounts(config).accounts, name)) throw new Error('Existing agy configuration was not replaced.');
   const target = mkdtempSync(path.join(agentDir, 'agy-login.'));
   let published = false;
   try {
@@ -70,11 +72,8 @@ export function sealAgyProviderLogin(agentDir, work, agy, bwrap) {
     stageFile(path.join(work, 'home/.local/share/keyrings/login.keyring'), path.join(keyring, 'login.keyring'), 1024 * 1024);
     stageFile(path.join(work, 'unlock'), path.join(keyring, 'unlock'), 4096);
     copyCli(path.join(work, 'home/.gemini/antigravity-cli'), path.join(target, 'antigravity-cli'));
-    const configStage = path.join(target, 'host-profile.json');
-    writeFileSync(configStage, `${JSON.stringify({ version: 1, agy, bwrap, credentialSource: target }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-    linkSync(configStage, config);
+    addAgyAccount(config, name, { version: 1, agy, bwrap, credentialSource: target });
     published = true;
-    rmSync(configStage);
     return target;
   } catch (error) {
     if (!published) rmSync(target, { recursive: true, force: true });
@@ -137,14 +136,15 @@ export async function waitForEnrollmentExit(child) {
   } finally { if (init !== undefined) closeSync(init); }
 }
 
-async function login([directory, vendorPath = '/usr/local/bin/agy', launcherPath = '/usr/bin/bwrap']) {
+async function login([directory, vendorPath = '/usr/local/bin/agy', launcherPath = '/usr/bin/bwrap', name = DEFAULT_AGY_ACCOUNT]) {
+  checkAccountName(name);
   if (process.platform !== 'linux' || !process.stdin.isTTY || !process.stdout.isTTY || process.env.PI_WORKER_HOST_RPC === '1') {
     throw new Error('agy provider sign-in requires your interactive host terminal.');
   }
   if (!directory || !path.isAbsolute(directory) || !path.isAbsolute(vendorPath) || !path.isAbsolute(launcherPath)) throw new Error('Absolute runtime and Pi user directory paths required.');
   const agentDir = realpathSync(directory), agy = realpathSync(vendorPath), bwrap = realpathSync(launcherPath);
   checkAgentDirectory(agentDir);
-  if (lstatSync(path.join(agentDir, 'agy-primary.json'), { throwIfNoEntry: false })) throw new Error('agy is already configured.');
+  if (Object.hasOwn(readAgyAccounts(path.join(agentDir, 'agy-primary.json')).accounts, name)) throw new Error('agy is already configured.');
   const binary = lstatSync(agy), launcher = lstatSync(bwrap);
   if (!binary.isFile() || (binary.mode & 0o7022) !== 0 || binary.size > 512 * 1024 * 1024 ||
       createHash('sha256').update(readFileSync(agy)).digest('hex') !== MANAGED_PERSONAL_AGY_SHA256 ||
@@ -177,7 +177,7 @@ async function login([directory, vendorPath = '/usr/local/bin/agy', launcherPath
       ...['unlock', 'bus.conf'].flatMap(name => ['--ro-bind', path.join(work, name), `/run/agy/${name}`]),
       '--chdir', '/home/agy', '--', '/bin/bash', '-ceu', 'IFS= read -r start <&4 && [[ $start == start ]] || exit 1; exec 4<&-; exec "$@"', 'agy-enroll-start',
       '/usr/bin/node', '/run/pi-bridge/egress.mjs', 'inside', '/usr/bin/dbus-run-session', '--config-file=/run/agy/bus.conf', '--', '/bin/bash', '-ceu', setupKeyring];
-    console.error('Use the official agy prompts for your dedicated personal account. Do not enable billing or send a model prompt. Exit agy when sign-in completes.');
+    console.error('Use the official agy prompts for your dedicated, authorized account. Do not enable billing or send a model prompt. Exit agy when sign-in completes.');
     const child = spawn(bwrap, args, { cwd: work, stdio: ['inherit', 'inherit', 'inherit', 'pipe', 'pipe'], env: { PATH: '/usr/bin:/bin' } });
     let interrupted = false;
     const stop = () => { interrupted = true; child.kill('SIGTERM'); };
@@ -187,8 +187,8 @@ async function login([directory, vendorPath = '/usr/local/bin/agy', launcherPath
       const [code] = await waitForEnrollmentExit(child);
       if (interrupted || code !== 0) throw new Error('agy sign-in did not complete. Nothing enrolled.');
     } finally { for (const signal of signals) process.off(signal, stop); }
-    const source = sealAgyProviderLogin(agentDir, work, agy, bwrap);
-    console.error(`Dedicated agy login state sealed at ${source}. Restart Pi to pick agy. No Sandbox credential mount was enabled.`);
+    sealAgyProviderLogin(agentDir, work, agy, bwrap, name);
+    console.error(`Saved dedicated agy login: ${name}. Use /agy:accounts in Pi to manage it.`);
   } finally {
     try { await close?.(); } finally { rmSync(work, { recursive: true, force: true }); }
   }
