@@ -6,6 +6,7 @@ import { Text, stripTerminalSequences, truncateToWidth, visibleWidth, type Compo
 import { defineTool, getAgentDir, type AgentToolResult, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { assertWorkerAgySession, workerAgyLogin } from "./agy-primary-settings.js";
 import { AGY_PRIMARY_PROVIDER, assertManagedAgyPrimaryRoute, offersAgyRoute } from "../_shared/agy-primary-route.js";
+import { isEnrolledAgyIntent } from "../_shared/agy-personal-contract.js";
 import { resolveExtensionModel, assertChildAgentRouteAllowed, parseModelThinkingPair } from "../_shared/model-spec.js";
 import { throwIfAborted } from "../_shared/cancellation.js";
 import { claimRoutedAsyncCompletion, type RoutedAsyncCompletionClaim } from "../_shared/async-completion-route.js";
@@ -75,7 +76,7 @@ type RunRuntime = {
   sandbox: WorkerSandboxReference; contextFile?: string; inputs: RetainedInput[];
   repositoryBefore: RepositorySnapshot[]; pendingWorkSessionId?: string; interruptionWarnings?: string[]; runtimeFingerprint: string; releaseOrdinal: number;
   launchProjectCwd?: string; parentSessionId?: string;
-  /** Host-selected private Personal Free agy admission for this exact work run; absent by default. */
+  /** Role-bound Pi enrollment or work-only trial admission for this exact run. */
   personalAgy?: ManagedPersonalAgyAnyRunRuntime;
 };
 type WorkerRuntime = { version: 2; inputs: RetainedInput[]; repositoryBaselines?: Array<{ path: string; resolvedCommit: string }>; cacheLineage?: WorkerCacheLineageRecord };
@@ -757,12 +758,16 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       const record: WorkerLaunchRecord = { workerId: worker.workerId, runId: run.runId, jobId: run.jobId!, sessionId, sessionFile, workerRoot: paths.stateDir, workspaceRoot: worker.workspaceRoot, taskIds: run.taskIds, role: worker.role, modelSelection: worker.modelSelection!, ...(worker.runtime?.cacheLineage ? { cacheLineage: worker.runtime.cacheLineage as WorkerCacheLineageRecord } : {}) };
       assertLaunchClaimOpen(item.workerId, item.runId, nonce);
       // Reverify the selected route before marking any Sandbox creation side effect.
-      if (item.runtime.personalAgy) assertManagedPersonalAgyRunBinding(item.runtime.sandbox, item.runtime.personalAgy);
+      const admitted = item.runtime.personalAgy;
+      if (admitted) {
+        if (isLiveRuntime(admitted) && isEnrolledAgyIntent(admitted.liveTrial)) {
+          if (admitted.liveTrial.role !== worker.role) throw new Error("Enrolled agy role mismatch.");
+        } else if (worker.role !== "work") throw new Error("Personal agy trial is only admitted for work runs.");
+        assertManagedPersonalAgyRunBinding(item.runtime.sandbox, admitted);
+      }
       sandboxCreationStarted = true;
       item.runtime.sandbox = await launchSideEffect(item.workerId, item.runId, nonce, () => createSandbox(sbx(), item.runtime.sandbox));
-      if (item.runtime.personalAgy) {
-        if (worker.role !== "work") throw new Error("Personal agy mode is only admitted for work runs.");
-        const admitted = item.runtime.personalAgy;
+      if (admitted) {
         item.runtime.personalAgy = await launchSideEffect(item.workerId, item.runId, nonce, () => provisionPersonalAgy(sbx(), item.runtime.sandbox, admitted));
         const selected = parseWorkerModelSelection(record.modelSelection);
         record.personalAgy = managedPersonalAgyGuestSelection(item.runtime.personalAgy,

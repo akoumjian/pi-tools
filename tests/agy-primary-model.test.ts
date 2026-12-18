@@ -1,8 +1,9 @@
 import { offersAgyRoute } from "../extensions/_shared/agy-primary-route.js";
-import { readCatalog, saveCatalog } from "../extensions/acp-agent/primary-host.js";
+import { readCatalog, recordCatalogWindow, saveCatalog } from "../extensions/acp-agent/primary-host.js";
+import { registerLocalAgyPrimary } from "../extensions/acp-agent/primary-local.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -30,7 +31,7 @@ import {
 import { Type } from "typebox";
 import {
   AGY_PRIMARY_NO_PI_CREDENTIAL,
-  agyPrimaryProviderConfig, discoverAgyCatalog, geminiCombination,
+  agyPrimaryProviderConfig, discoverAgyCatalog, geminiCombination, withObservedWindow,
   registerAgyPrimaryModel,
   AgyPrimaryRuntime,
   type AgyPrimaryCombination
@@ -79,7 +80,7 @@ function alternateProvider(calls: AltCall[]): ProviderConfig {
   };
 }
 
-async function harness(scenario: object, options: { combinations?: AgyPrimaryCombination[]; tools?: string[]; relay?: boolean | "active"; project?: boolean; history?: Message[]; forkHistory?: boolean; configure?: (api: ExtensionAPI, root: string) => void; confirm?: () => Promise<boolean>; cancelGraceMs?: number; startupTimeoutMs?: number; sessionCwd?: string } = {}) {
+async function harness(scenario: object, options: { verifyEnrollment?(): void; onContextWindow?(id: string, size: number): void; combinations?: AgyPrimaryCombination[]; tools?: string[]; relay?: boolean | "active"; project?: boolean; history?: Message[]; forkHistory?: boolean; configure?: (api: ExtensionAPI, root: string) => void; confirm?: () => Promise<boolean>; cancelGraceMs?: number; startupTimeoutMs?: number; sessionCwd?: string } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-agy-primary-"));
   const agentDir = path.join(root, "agent");
   const logPath = path.join(root, "fake-agy.jsonl");
@@ -98,6 +99,8 @@ async function harness(scenario: object, options: { combinations?: AgyPrimaryCom
         tools: options.relay === "active" ? "active" : options.relay ? options.tools : undefined,
         projectSystemPrompt: options.project,
         combinations: options.combinations ?? [HYDROGEN, PLAIN],
+        verifyEnrollment: options.verifyEnrollment,
+        onContextWindow: options.onContextWindow,
         launch: (_id, bridge, projection) => ({ ...(projection ? { setup: JSON.stringify(projection) } : {}), command: process.execPath, args: [fakeAgy], cwd: root, sessionCwd: options.sessionCwd, env: { PATH: process.env.PATH ?? "", PRIMARY_FAKE_AGY_SCENARIO: JSON.stringify(scenario), PRIMARY_FAKE_AGY_LOG: logPath, ...(projection ? { PRIMARY_FAKE_AGY_PROFILE: "1" } : {}), ...(bridge ? { PRIMARY_FAKE_AGY_RELAY: JSON.stringify({ socketPath: bridge.socketPath, token: bridge.token, name: bridge.mcpServer.name }) } : {}) } }),
         startupTimeoutMs: options.startupTimeoutMs ?? 20_000,
         cancelGraceMs: options.cancelGraceMs ?? 2_000
@@ -712,6 +715,250 @@ test("seam probe: a provider-emitted tool call reaches a model-only tool through
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
+
+const NEON = geminiCombination("gemini-4-neon", ["high"]);
+const NEON_SCENARIO = {
+  model: { current: NEON.id, options: [NEON.id] },
+  thought: { current: "high", options: ["high"] }
+};
+
+test("only the exact Neon catalog ID gets the nominal 1M window", () => {
+  assert.equal(NEON.contextWindow, 1_000_000);
+  assert.match(NEON.name, /nominal/);
+  assert.equal(NEON.maxTokens, 4096);
+  for (const id of ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon-preview", "gemini-pro-orchestrator-neon"]) {
+    const model = geminiCombination(id, ["high"]);
+    assert.equal(model.contextWindow, 65_536, id);
+    assert.equal(model.maxTokens, 4096, id);
+  }
+});
+
+test("Neon continues across the former idle and pending-tool compaction threshold", async () => {
+  for (const withTool of [false, true]) {
+    const h = await harness(NEON_SCENARIO, { combinations: [NEON], relay: withTool, tools: withTool ? ["read_many"] : [],
+      configure(api) {
+        if (withTool) api.registerTool(defineTool({
+          name: "read_many", label: "Read fixture", description: "Synthetic fixture",
+          parameters: Type.Object({ files: Type.Array(Type.Object({ path: Type.Literal("fixture.txt") })) }),
+          async execute() {
+            return { content: [{ type: "text", text: "PROFILE_FIXTURE_CONTENT" + "x".repeat(60_000) }], details: {} };
+          }
+        }));
+      }
+    });
+    try {
+      await h.session.setModel(h.agy(NEON.id));
+      h.session.setThinkingLevel("high");
+      h.session.setAutoCompactionEnabled(true);
+      const compactions: string[] = [];
+      h.session.subscribe(event => { if (event.type === "compaction_start") compactions.push(event.reason); });
+      // The fixture echoes the prompt. In the tool case only the 60k result crosses 49,152 tokens.
+      await h.session.prompt("a".repeat(withTool ? 70_000 : 110_000));
+      assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
+      if (withTool) {
+        assert.ok(h.session.getContextUsage()!.tokens! < 49_152);
+        await h.session.prompt("test profile read");
+        assert.equal(textOf(h.lastAssistant()), "PROFILE_TOOL_ROUNDTRIP_OK", h.lastAssistant().errorMessage);
+      }
+      assert.ok(h.session.getContextUsage()!.tokens! > 49_152);
+      await h.session.prompt("continue");
+      assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
+      assert.deepEqual(compactions, []);
+      const methods = methodsOf(await h.log());
+      assert.equal(methods.filter(m => m === "session/new").length, 1);
+      assert.equal(methods.filter(m => m === "session/prompt").length, withTool ? 3 : 2);
+      assert.ok(!methods.includes("session/cancel"));
+      assert.equal(h.altCalls.length, 0);
+    } finally { await h.close(); }
+  }
+});
+
+test("agy limit stops retain the reply and distinct notice without overflow recovery or ACP rebuild", async () => {
+  for (const limitStop of ["max_tokens", "max_turn_requests"]) {
+    const h = await harness({ ...NEON_SCENARIO, limitStop }, { combinations: [NEON] });
+    try {
+      await h.session.setModel(h.agy(NEON.id));
+      h.session.setThinkingLevel("high");
+      h.session.setAutoCompactionEnabled(true);
+      const compactions: string[] = [];
+      h.session.subscribe(event => { if (event.type === "compaction_start") compactions.push(event.reason); });
+      await h.session.prompt("q".repeat(36_000)); // Echo makes the history too large to rebuild (>64 KiB).
+      await h.session.prompt("reach limit");
+      const reply = h.lastAssistant();
+      assert.equal(reply.stopReason, "stop");
+      assert.deepEqual(reply.usage, ZERO_USAGE);
+      assert.match(textOf(reply), limitStop === "max_tokens" ? /^partial answer\s+\[agy: Token limit/ : /^partial answer\s+\[agy: Request limit/);
+      await h.session.prompt("continue");
+      assert.equal(textOf(h.lastAssistant()), `agy[${NEON.id}|high] echo: continue`, h.lastAssistant().errorMessage);
+      assert.deepEqual(compactions, []);
+      const methods = methodsOf(await h.log());
+      assert.equal(methods.filter(m => m === "session/new").length, 1);
+      assert.equal(methods.filter(m => m === "session/prompt").length, 3);
+      assert.ok(!methods.includes("session/close"));
+      await h.session.prompt("empty limit");
+      assert.match(textOf(h.lastAssistant()), /^\[agy: /);
+      assert.equal(h.altCalls.length, 0);
+    } finally { await h.close(); }
+  }
+});
+
+test("ACP usage_update raises Hydrogen's live window before the next barrier, never assistant usage", async () => {
+  const id = "gemini-4-hydrogen";
+  const models = [geminiCombination(id, ["high"]), NEON];
+  const observations: Array<[string, number]> = [];
+  const h = await harness({ ...NEON_SCENARIO, model: { current: NEON.id, options: [id, NEON.id] },
+    usage: [{ size: 1_048_576, used: 0 }], staleUsage: true }, {
+    combinations: models,
+    onContextWindow(model, size) { observations.push([model, size]); }
+  });
+  try {
+    await h.session.setModel(h.agy(id));
+    h.session.setThinkingLevel("high");
+    h.session.setAutoCompactionEnabled(true);
+    const compactions: string[] = [];
+    h.session.subscribe(event => { if (event.type === "compaction_start") compactions.push(event.reason); });
+    assert.equal(h.session.model?.contextWindow, 65_536);
+    await h.session.prompt("measure");
+    assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
+    assert.deepEqual(h.lastAssistant().usage, ZERO_USAGE);
+    assert.equal(h.agy(id).contextWindow, 1_048_576);
+    assert.equal(h.session.model?.contextWindow, 1_048_576);
+    assert.equal(h.session.thinkingLevel, "high");
+    await h.session.prompt("a".repeat(110_000));
+    assert.ok(h.session.getContextUsage()!.tokens! > 49_152);
+    await h.session.prompt("continue");
+    assert.equal(textOf(h.lastAssistant()), `agy[${id}|high] echo: continue`);
+    assert.deepEqual(compactions, []);
+    await h.session.setModel(h.agy(NEON.id));
+    await h.session.prompt("other model");
+    assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
+    assert.equal(h.agy(NEON.id).contextWindow, 1_000_000);
+    assert.deepEqual(observations, [[id, 1_048_576]]);
+    assert.equal(methodsOf(await h.log()).filter(m => m === "session/new").length, 1);
+    assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+});
+
+test("scoped Ctrl+P restores the observed agy window before the next request", async () => {
+  const id = "gemini-4-hydrogen";
+  const h = await harness({ ...NEON_SCENARIO, model: { current: id, options: [id, NEON.id] },
+    usage: [{ size: 1_048_576, used: 0 }] }, { combinations: [geminiCombination(id, ["high"]), NEON] });
+  try {
+    const stale = h.agy(id);
+    h.session.setScopedModels([{ model: stale, thinkingLevel: "high" }, { model: h.agy(NEON.id), thinkingLevel: "high" }]);
+    await h.session.setModel(stale);
+    h.session.setThinkingLevel("high");
+    h.session.setAutoCompactionEnabled(true);
+    const compactions: string[] = [];
+    h.session.subscribe(event => { if (event.type === "compaction_start") compactions.push(event.reason); });
+    await h.session.prompt("measure");
+    assert.equal(h.session.model?.contextWindow, 1_048_576);
+    await h.session.prompt("a".repeat(110_000));
+    assert.ok(h.session.getContextUsage()!.tokens! > 49_152);
+    assert.equal((await h.session.cycleModel())?.model.id, NEON.id);
+    assert.equal((await h.session.cycleModel())?.model.id, id);
+    assert.equal(stale.contextWindow, 65_536, "do not mutate scoped snapshots");
+    assert.equal(h.session.model?.contextWindow, 1_048_576);
+    assert.equal(h.session.thinkingLevel, "high");
+    await h.session.prompt("continue");
+    assert.equal(textOf(h.lastAssistant()), `agy[${id}|high] echo: continue`);
+    assert.deepEqual(compactions, []);
+    assert.equal(methodsOf(await h.log()).filter(m => m === "session/new").length, 1);
+    assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+});
+
+test("agy refresh carries the latest live observation but not selectors or another enrollment", async () => {
+  const ago = Date.now() - 1000;
+  const observed = withObservedWindow(NEON, 1_048_576, ago);
+  const refreshed = geminiCombination(NEON.id, ["low"]);
+  const api = { on() {}, registerProvider() {} } as unknown as ExtensionAPI;
+  const input = (): never => { throw new Error("no launch during metadata refresh"); };
+  const update = registerLocalAgyPrimary(api, input, [observed, HYDROGEN]);
+  assert.deepEqual(await update([refreshed]), [withObservedWindow(refreshed, 1_048_576, ago)]);
+  const newer = withObservedWindow(refreshed, 900_000);
+  assert.deepEqual(await update([newer]), [newer]);
+  assert.deepEqual(await update([refreshed], input), [refreshed]);
+});
+
+test("re-observing the same agy window refreshes only its measurement timestamp", async () => {
+  const ago = Date.now() - 1000;
+  const measured = withObservedWindow(NEON, 1_048_576, ago);
+  const h = await harness({ ...NEON_SCENARIO, usage: [{ size: measured.contextWindow, used: 0 }] }, {
+    combinations: [measured],
+    onContextWindow(id, size) { recordCatalogWindow(path.join(h.root, "catalog.json"), "seal", id, size); }
+  });
+  try {
+    const cache = path.join(h.root, "catalog.json");
+    saveCatalog(cache, "seal", [measured], ago);
+    await h.session.setModel(h.agy(NEON.id));
+    h.session.setThinkingLevel("high");
+    await h.session.prompt("confirm");
+    assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
+    assert.ok(readCatalog(cache, "seal")![0]!.windowObservedAt! > ago);
+    assert.equal(JSON.parse(await readFile(cache, "utf8")).at, ago);
+  } finally { await h.close(); }
+});
+
+test("ACP usage_update ignores malformed, foreign, drifted or stale-enrollment observations", async () => {
+  const valid = { size: 1_048_576, used: 79 };
+  const invalid = [{ ...valid, sessionId: "foreign" }, { size: 0, used: 0 }, { ...valid, size: 1.5 },
+    { ...valid, used: -1 }, { ...valid, used: 1.5 }, { ...valid, size: 78 }, { ...valid, size: 1_000_000_000 }];
+  for (const mode of ["invalid", "drift", "stale", "cache-error"]) {
+    let checks = 0, observations = 0;
+    const h = await harness({ ...NEON_SCENARIO, thought: { current: "high", options: ["high", "low"] },
+      usage: mode === "invalid" ? invalid : [valid], driftDuringPrompt: mode === "drift" }, {
+      combinations: [NEON],
+      verifyEnrollment() { if (++checks > 2 && mode === "stale") throw new Error("switched enrollment"); },
+      onContextWindow() { observations++; throw new Error("cache unavailable"); }
+    });
+    try {
+      await h.session.setModel(h.agy(NEON.id));
+      h.session.setThinkingLevel("high");
+      await h.session.prompt("test");
+      assert.equal(h.lastAssistant().stopReason, mode === "drift" ? "error" : "stop", mode);
+      assert.equal(h.agy(NEON.id).contextWindow, mode === "cache-error" ? valid.size : 1_000_000, mode);
+      assert.equal(observations, mode === "cache-error" ? 1 : 0, mode);
+      assert.equal(h.altCalls.length, 0);
+    } finally { await h.close(); }
+  }
+});
+
+test("observed windows persist only in the bounded fresh catalog for that model, seal and binary", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "catalog-size-"));
+  const file = path.join(root, "cache.json");
+  try {
+    const models = [NEON, geminiCombination("gemini-4-hydrogen", ["high"])];
+    const at = Date.now() - 1000;
+    saveCatalog(file, "seal", models, at);
+    recordCatalogWindow(file, "other", NEON.id, 12345);
+    recordCatalogWindow(file, "seal", "unknown", 12345);
+    recordCatalogWindow(file, "seal", NEON.id, 999_999_999);
+    assert.deepEqual(readCatalog(file, "seal"), models);
+    recordCatalogWindow(file, "seal", NEON.id, 1_048_576);
+    assert.equal((await stat(file)).mode & 0o777, 0o600);
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(saved.at, at);
+    const decoded = readCatalog(file, "seal")!;
+    assert.equal(decoded[0]!.contextWindow, 1_048_576);
+    assert.doesNotMatch(decoded[0]!.name, /nominal/);
+    assert.deepEqual(decoded[1], models[1]);
+    assert.equal(readCatalog(file, "other"), undefined);
+    for (const patch of [{ binary: "changed" }, { at: 0 }]) {
+      await writeFile(file, JSON.stringify({ ...saved, ...patch }));
+      recordCatalogWindow(file, "seal", NEON.id, 54321);
+      assert.equal(readCatalog(file, "seal"), undefined);
+    }
+    for (const window of [{ size: 1_048_576, at: 0 }, { size: -2, at }, { size: 2.5, at }]) {
+      saved.models[0].window = window;
+      await writeFile(file, JSON.stringify(saved));
+      assert.deepEqual(readCatalog(file, "seal"), models);
+    }
+    await chmod(file, 0o644);
+    recordCatalogWindow(file, "seal", NEON.id, 54321);
+    assert.equal(readCatalog(file, "seal"), undefined);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test("ACP catalog discovery uses per-model levels without inference and caches only for this seal", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "catalog-"));

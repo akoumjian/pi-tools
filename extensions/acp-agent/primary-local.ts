@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { AGY_PRIMARY_PROVIDER } from "../_shared/agy-primary-route.js";
 import { prepareIsolatedAgyLaunch } from "./isolated-agy.js";
-import { discoverAgyCatalog, registerAgyPrimaryModel, agyPrimaryProviderConfig, type AgyPrimaryCombination, type AgyPrimaryOptions, type AgyPrimaryProjection } from "./primary-model.js";
+import { discoverAgyCatalog, registerAgyPrimaryModel, agyPrimaryProviderConfig, withObservedWindow, type AgyPrimaryCombination, type AgyPrimaryOptions, type AgyPrimaryProjection } from "./primary-model.js";
 import { startLocalEgress } from "./agy-local-egress.mjs";
 
 export type LocalPrimaryInput = {
@@ -23,7 +23,8 @@ export function registerLocalAgyPrimary(
   api: ExtensionAPI,
   input: () => LocalPrimaryInput,
   combinations: AgyPrimaryCombination[],
-  currentSession?: Pick<ExtensionContext, "cwd" | "sessionManager">
+  currentSession?: Pick<ExtensionContext, "cwd" | "sessionManager">,
+  onContextWindow?: AgyPrimaryOptions["onContextWindow"]
 ) {
   const workspaces = new Map<string, string>();
   api.on("session_start", (_event, ctx) => {
@@ -32,6 +33,7 @@ export function registerLocalAgyPrimary(
   api.on("session_shutdown", (_event, ctx) => { workspaces.delete(ctx.sessionManager.getSessionId()); });
   const options: AgyPrimaryOptions = {
     combinations,
+    onContextWindow,
     verifyEnrollment: () => { input(); },
     tools: "active",
     projectSystemPrompt: true,
@@ -58,11 +60,19 @@ export function registerLocalAgyPrimary(
     if (!next.length) {
       options.combinations = [];
       api.unregisterProvider(AGY_PRIMARY_PROVIDER);
-      return;
+      return [];
     }
+    // /agy:refresh can outlive the disk catalog or follow a failed cache write. Carry
+    // only window metadata from this enrollment, never selectors or removed models.
+    if (!replacement) next = next.map(model => {
+      const old = options.combinations.find(item => item.id === model.id);
+      if (!old?.windowObservedAt || old.windowObservedAt <= (model.windowObservedAt ?? 0)) return model;
+      return withObservedWindow(model, old.contextWindow, old.windowObservedAt);
+    });
     const config = agyPrimaryProviderConfig({ ...options, combinations: next }, primary);
     api.registerProvider(AGY_PRIMARY_PROVIDER, config);
     options.combinations = next;
+    return next;
   };
 }
 

@@ -1,4 +1,4 @@
-import { geminiCombination, validateAgyPrimaryCombinations, type AgyPrimaryCombination } from "./primary-model.js";
+import { geminiCombination, validateAgyPrimaryCombinations, withObservedWindow, type AgyPrimaryCombination } from "./primary-model.js";
 import { checkAccountName, DEFAULT_AGY_ACCOUNT, readAgyAccounts, selectAgyAccount } from "../_shared/agy-accounts.js";
 import { bindWorkerAgySession } from "../worker/agy-primary-settings.js";
 import { spawn } from "node:child_process";
@@ -26,6 +26,12 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
   function bind() {
     if (currentSessionId) bindWorkerAgySession(currentSessionId, enrolled?.identity);
   }
+  function cacheFor(name: string) {
+    return path.join(agentDir, name === DEFAULT_AGY_ACCOUNT ? "agy-models.json" : `agy-models.${name}.json`);
+  }
+  function onContextWindow(id: string, size: number) {
+    if (enrolled) recordCatalogWindow(cacheFor(enrolled.name), enrolled.identity, id, size);
+  }
   async function load(force: boolean, ctx?: ExtensionCommandContext, target?: string) {
     const epoch = sessionEpoch;
     const state = readAgyAccounts(configPath);
@@ -34,9 +40,10 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
     if (!name) return false;
     const host = sealedHost(configPath, name);
     if (!host) throw new Error("Missing account.");
-    const cache = path.join(agentDir, name === DEFAULT_AGY_ACCOUNT ? "agy-models.json" : `agy-models.${name}.json`);
+    const cache = cacheFor(name);
     const offline = process.env.PI_OFFLINE === "1" || process.argv.includes("--offline");
     let models = force ? undefined : readCatalog(cache, host.identity);
+    const discovered = !models;
     if (!models) {
       if (!force && offline) { catalogUnavailable = true; throw new Error("No cached agy catalog in offline mode."); }
       ctx?.ui.notify("Checking available Gemini models with agy…", "info");
@@ -44,20 +51,28 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
       catch (error) { catalogUnavailable = true; throw error; }
       host.verify();
       if (ctx && (epoch !== sessionEpoch || !ctx.isIdle())) throw new Error("Pi became busy during discovery.");
+      // Discovery refreshes selectors, not model limits. Carry forward only fresh observations.
+      const previous = readCatalog(cache, host.identity);
+      models = models.map(model => {
+        const old = previous?.find(item => item.id === model.id);
+        return old?.windowObservedAt ? withObservedWindow(model, old.contextWindow, old.windowObservedAt) : model;
+      });
+    }
+    if (target && target !== state.active) selectAgyAccount(configPath, state.active, target);
+    host.input();
+    if (update) models = await update(models, enrolled?.identity === host.identity ? undefined : host.input);
+    else update = registerLocalAgyPrimary(api, host.input, models, ctx, onContextWindow);
+    enrolled = host;
+    bind();
+    catalogUnavailable = false;
+    sealRejected = false;
+    if (discovered) {
       try { saveCatalog(cache, host.identity, models); }
       catch {
         const message = "Could not cache agy models. This session will use the verified catalog.";
         if (ctx?.hasUI) ctx.ui.notify(message, "warning"); else process.stderr.write(`${message}\n`);
       }
     }
-    if (target && target !== state.active) selectAgyAccount(configPath, state.active, target);
-    host.input();
-    if (update) await update(models, enrolled?.identity === host.identity ? undefined : host.input);
-    else update = registerLocalAgyPrimary(api, host.input, models, ctx);
-    enrolled = host;
-    bind();
-    catalogUnavailable = false;
-    sealRejected = false;
     return true;
   }
   try { await load(false); }
@@ -251,25 +266,51 @@ function sealedHost(configPath: string, name: string) {
   return { name, verify, input, identity: source.identitySha256 };
 }
 
+function fresh(timestamp: number) {
+  const age = Date.now() - timestamp;
+  return Number.isSafeInteger(timestamp) && age >= 0 && age <= 86_400_000;
+}
+
 export function readCatalog(file: string, identity: string): AgyPrimaryCombination[] | undefined {
+  return catalogSnapshot(file, identity)?.models;
+}
+
+function catalogSnapshot(file: string, identity: string): { at: number; models: AgyPrimaryCombination[] } | undefined {
   try {
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || (stat.mode & 0o077) || stat.size > 32768) return;
     const saved = JSON.parse(readFileSync(file, "utf8"));
     if (saved.version !== 1 || saved.identity !== identity || saved.binary !== MANAGED_PERSONAL_AGY_SHA256 ||
-        !Number.isSafeInteger(saved.at) || saved.at > Date.now() || Date.now() - saved.at > 86400000 ||
+        !fresh(saved.at) ||
         !Array.isArray(saved.models) || saved.models.length > 64) return;
-    const models = saved.models.map(({ id, levels }: { id: string; levels: string[] }) => geminiCombination(id, levels));
+    const models = saved.models.map(({ id, levels, window }: { id: string; levels: string[]; window?: { size: number; at: number } }) => {
+      const model = geminiCombination(id, levels);
+      return window && fresh(window.at) ? withObservedWindow(model, window.size, window.at) : model;
+    });
     validateAgyPrimaryCombinations(models);
-    return models;
+    return { at: saved.at, models };
   } catch { return undefined; }
 }
 
-export function saveCatalog(file: string, identity: string, catalog: AgyPrimaryCombination[]) {
+export function recordCatalogWindow(file: string, identity: string, id: string, size: number) {
+  // Do not revive a stale catalog or renew selector authority with a usage snapshot.
+  const saved = catalogSnapshot(file, identity);
+  const model = saved?.models.find(item => item.id === id);
+  if (!saved || !model) return;
+  const updated = withObservedWindow(model, size);
+  if (updated !== model) saveCatalog(file, identity, saved.models.map(item => item === model ? updated : item), saved.at);
+}
+
+export function saveCatalog(file: string, identity: string, catalog: AgyPrimaryCombination[], at = Date.now()) {
   const temp = `${file}.${randomUUID()}`;
-  const models = catalog.map(({ id, thoughtLevels }) => ({ id, levels: Object.keys(thoughtLevels ?? {}) }));
+  const models = catalog.map(({ id, thoughtLevels, contextWindow, windowObservedAt }) => ({
+    id, levels: Object.keys(thoughtLevels ?? {}),
+    ...(windowObservedAt ? { window: { size: contextWindow, at: windowObservedAt } } : {})
+  }));
+  const text = JSON.stringify({ version: 1, identity, binary: MANAGED_PERSONAL_AGY_SHA256, at, models });
+  if (Buffer.byteLength(text) > 32768) throw new Error("agy model catalog exceeds its cache limit.");
   try {
-    writeFileSync(temp, JSON.stringify({ version: 1, identity, binary: MANAGED_PERSONAL_AGY_SHA256, at: Date.now(), models }), { flag: "wx", mode: 0o600 });
+    writeFileSync(temp, text, { flag: "wx", mode: 0o600 });
     renameSync(temp, file);
   } finally { rmSync(temp, { force: true }); }
 }
