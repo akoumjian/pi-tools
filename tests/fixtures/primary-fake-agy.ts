@@ -18,6 +18,9 @@ type Scenario = {
   duplicateThoughtSelector?: boolean;
   setThoughtMovesModel?: string;
   thoughtChunk?: boolean;
+  limitStop?: "max_tokens" | "max_turn_requests";
+  usage?: Array<{ size: number; used: number; sessionId?: string }>;
+  staleUsage?: boolean;
   embeddedContext?: boolean;
   /** true: move the thought level mid-turn; "withdraw-thought-offer": keep it current but stop offering it. */
   driftDuringPrompt?: boolean | "withdraw-thought-offer";
@@ -43,6 +46,7 @@ const state = { model: scenario.model?.current, thought: scenario.thought?.curre
 let honorCancel: (() => void) | undefined;
 let buffer = "";
 let sessions = 0;
+let prompts = 0;
 const relay = JSON.parse(process.env.PRIMARY_FAKE_AGY_RELAY ?? "null") as { socketPath: string; token: string; name: string } | null;
 let mcp: ((method: string, params: Json) => Promise<Json>) | undefined;
 let rpc = 0;
@@ -107,6 +111,7 @@ async function handle(method: string, params: Json): Promise<Json> {
     return { sessionId: `primary-session-${++sessions}`, configOptions: configOptions() };
   }
   if (method === "session/set_config_option") {
+    if (scenario.staleUsage) update(params.sessionId, { sessionUpdate: "usage_update", size: 200000, used: 42 });
     if (scenario.model && params.configId === (scenario.model.id ?? "agy-model")) {
       if (scenario.model.confirm !== false) state.model = params.value;
       if (scenario.levelsByModel?.[params.value]) state.thoughtOptions = scenario.levelsByModel[params.value]!;
@@ -122,6 +127,14 @@ async function handle(method: string, params: Json): Promise<Json> {
   if (method === "session/prompt") {
     const text = (params.prompt as Json[]).filter((block) => block.type === "text").map((block) => block.text).join("\n");
     log({ event: "prompt-config", model: state.model, thought: state.thought ?? null });
+    if (++prompts === 1) for (const { size, used, sessionId } of scenario.usage ?? []) {
+      update(sessionId ?? params.sessionId, { sessionUpdate: "usage_update", size, used });
+    }
+    if (scenario.limitStop && text === "empty limit") return { stopReason: scenario.limitStop };
+    if (scenario.limitStop && text === "reach limit") {
+      update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial answer" } });
+      return { stopReason: scenario.limitStop };
+    }
     if (relay && text === "test profile read") {
       const result = await relayTool(params.sessionId, "read_many", { files: [{ path: "fixture.txt" }] });
       if (result.isError || !result.content.some((part: { text?: string }) => part.text?.includes("PROFILE_FIXTURE_CONTENT"))) {
@@ -191,7 +204,12 @@ process.stdin.on("data", (chunk: string) => {
       continue;
     }
     void handle(message.method, message.params ?? {}).then(
-      (result) => send({ id: message.id, result }),
+      (result) => {
+        send({ id: message.id, result });
+        if (scenario.staleUsage && message.method === "session/prompt") {
+          update(message.params.sessionId, { sessionUpdate: "usage_update", size: 300000, used: 42 });
+        }
+      },
       (error: Error & { code?: number }) => send({ id: message.id, error: { code: error.code ?? -32603, message: error.message } })
     );
   }

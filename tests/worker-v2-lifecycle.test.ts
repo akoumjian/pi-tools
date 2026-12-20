@@ -12,6 +12,7 @@ import { Check } from "typebox/value";
 import { registerWorkerExtension, type WorkerExtensionDependencies } from "../extensions/worker/index.js";
 import { isLiveRuntime, type ManagedPersonalAgyAnyRunRuntime, type ManagedPersonalAgyHostSelection, type ManagedPersonalAgyLiveRunRuntime, type ManagedPersonalAgySelector } from "../extensions/worker/agy-personal.js";
 import { parseManagedPersonalAgyGuestSelection } from "../extensions/_shared/agy-personal-contract.js";
+import { bindWorkerAgySession, workerAgyLogin } from "../extensions/worker/agy-primary-settings.js";
 import type { WorkerSandboxReference } from "../extensions/worker/sandbox.js";
 import { createWorkerAndRun, getWorker, getWorkerRun, listWorkers, openWorkerRegistry, registerParentRuntime, storePreparedSet } from "../extensions/worker/registry.js";
 import type { ManagedAsyncJobHandle, JobMeta } from "../extensions/async-shell/index.js";
@@ -31,7 +32,7 @@ const model = (provider: string, id: string) => ({ id, name: id, provider, api: 
 type Launch = { record: any; runtime: any; resolve(job: JobMeta): void; handle: ManagedAsyncJobHandle; job(status: JobMeta["status"], exitCode?: number): JobMeta };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function fixture(options: { extraDependencies?: Partial<WorkerExtensionDependencies>; launchThrows?: boolean; mountThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferSandbox?: boolean; sandboxRelease?: any; tui?: boolean; cleanupHostLogRaceOnce?: boolean; discardRootFailsOnce?: boolean; preparedAuditDeleteFailsOnce?: boolean; preparedAuditClaimDeleteFailsOnce?: boolean; beadsStatus?: "closed" | "open" | "unavailable" } = {}) {
+async function fixture(options: { models?: Model<Api>[]; extraDependencies?: Partial<WorkerExtensionDependencies>; launchThrows?: boolean; mountThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferSandbox?: boolean; sandboxRelease?: any; tui?: boolean; cleanupHostLogRaceOnce?: boolean; discardRootFailsOnce?: boolean; preparedAuditDeleteFailsOnce?: boolean; preparedAuditClaimDeleteFailsOnce?: boolean; beadsStatus?: "closed" | "open" | "unavailable" } = {}) {
   const root = realpathSync(await mkdtemp(path.join(tmpdir(), "pi-worker-v2-lifecycle-")));
   const runtimeRoot = path.join(root, "runtime"); const workersRoot = path.join(runtimeRoot, "workers"); mkdirSync(workersRoot, { recursive: true });
   const bdPath = path.join(root, "bd"); const beadsStatus = options.beadsStatus ?? "closed";
@@ -42,7 +43,7 @@ const a=process.argv.slice(2);if(a[0]==='where')console.log(JSON.stringify({pref
   const messages: any[] = []; const messageAttempts: any[] = []; const notifications: string[] = []; const launches: Launch[] = []; const created: string[] = []; const removed: string[] = []; const cleanupAnnouncements: Promise<void>[] = [];
   let releaseSandbox = () => {}; const sandboxGate = options.deferSandbox ? new Promise<void>((resolve) => { releaseSandbox = resolve; }) : undefined; let removeFailures = 0; let cleanupHostLogRaces = 0; let discardRootFailures = 0; let preparedAuditDeleteFailures = 0; let preparedAuditClaimDeleteFailures = 0; let counter = 0;
   const random = () => `${(++counter).toString(16).padStart(8, "0")}-aaaa-4aaa-8aaa-aaaaaaaaaaaa`;
-  const baseContext = extensionToolContext({ cwd: root, hasUI: options.tui ?? false, mode: options.tui ? "tui" : "rpc", sessionManager: session, modelRegistry: { hasConfiguredAuth: () => true, getAll: () => [model("openai-codex", "gpt-6.3-astra"), model("anthropic", "claude-opus-5-5")] }, thinkingLevel: "xhigh", isIdle: () => true, hasPendingMessages: () => false, ui: { notify(message: string) { notifications.push(message); } } } as unknown as ExtensionContext);
+  const baseContext = extensionToolContext({ cwd: root, hasUI: options.tui ?? false, mode: options.tui ? "tui" : "rpc", sessionManager: session, modelRegistry: { hasConfiguredAuth: () => true, getAll: () => options.models ?? [model("openai-codex", "gpt-6.3-astra"), model("anthropic", "claude-opus-5-5")] }, thinkingLevel: "xhigh", isIdle: () => true, hasPendingMessages: () => false, ui: { notify(message: string) { notifications.push(message); } } } as unknown as ExtensionContext);
   const dependencies = {
     runtimeRoot, roots: { stateRoot: workersRoot, workspaceRoot: workersRoot }, codeRoot: root, preparedRoot: path.join(runtimeRoot, "prepared"), targetRoot: root, bdPath, sbxPath: "/fake/sbx", ...(options.sandboxRelease ? { sandboxRelease: options.sandboxRelease } : {}), random, now: () => new Date(`2026-01-01T00:00:${String(counter).padStart(2, "0")}.000Z`),
     waitForHostIdentity: async () => {}, cancellationResultGraceMs: 20, cancellationEofGraceMs: 20, ...(options.extraDependencies ?? {}),
@@ -399,14 +400,19 @@ test("review needs_input retains its exact subject lease and the same reviewer c
   } finally { await f.close(); }
 });
 
+function prepareConflict(f: Fixture) {
+  const target = path.join(f.root, "targets", "repo"); const candidate = path.join(f.root, "candidate"); mkdirSync(path.dirname(target), { recursive: true });
+  gitInit(target); writeFileSync(path.join(target, "shared.txt"), "base\n"); git(target, "add", "."); git(target, "commit", "-m", "base");
+  execFileSync("git", ["clone", "--no-local", "--no-hardlinks", target, candidate], { stdio: "ignore" }); git(candidate, "config", "user.name", "Test"); git(candidate, "config", "user.email", "test@example.invalid"); writeFileSync(path.join(candidate, "shared.txt"), "candidate\n"); git(candidate, "add", "."); git(candidate, "commit", "-m", "candidate");
+  writeFileSync(path.join(target, "shared.txt"), "target\n"); git(target, "add", "."); git(target, "commit", "-m", "target");
+  const parent = path.resolve(f.session.getSessionFile()!); const prepared = prepareWorkerMerges(parent, [{ id: `candidate_${"a".repeat(24)}`, candidateRepo: candidate, targetRepo: target, targetRef: "refs/heads/main", method: "merge", commitMessage: "merge", dependsOn: [] }], { preparedRoot: path.join(f.runtimeRoot, "prepared"), targetRoot: f.root, randomHex: () => "b".repeat(24) });
+  assert.equal(prepared.status, "resolution_required"); const db0 = f.registry(); storePreparedSet(db0, { preparedId: prepared.preparedId, parentSessionFile: parent, status: prepared.status, order: prepared.order, repositories: prepared.repositories, createdAt: prepared.createdAt }); db0.close();
+  return prepared;
+}
+
 test("integration starts in a fresh session, receives full conflict context, and resume preserves repositories and prior inputs", async () => {
   const f = await fixture(); try {
-    const target = path.join(f.root, "targets", "repo"); const candidate = path.join(f.root, "candidate"); mkdirSync(path.dirname(target), { recursive: true });
-    gitInit(target); writeFileSync(path.join(target, "shared.txt"), "base\n"); git(target, "add", "."); git(target, "commit", "-m", "base");
-    execFileSync("git", ["clone", "--no-hardlinks", target, candidate], { stdio: "ignore" }); git(candidate, "config", "user.name", "Test"); git(candidate, "config", "user.email", "test@example.invalid"); writeFileSync(path.join(candidate, "shared.txt"), "candidate\n"); git(candidate, "add", "."); git(candidate, "commit", "-m", "candidate");
-    writeFileSync(path.join(target, "shared.txt"), "target\n"); git(target, "add", "."); git(target, "commit", "-m", "target");
-    const parent = path.resolve(f.session.getSessionFile()!); const prepared = prepareWorkerMerges(parent, [{ id: `candidate_${"a".repeat(24)}`, candidateRepo: candidate, targetRepo: target, targetRef: "refs/heads/main", method: "merge", commitMessage: "merge", dependsOn: [] }], { preparedRoot: path.join(f.runtimeRoot, "prepared"), targetRoot: f.root, randomHex: () => "b".repeat(24) });
-    assert.equal(prepared.status, "resolution_required"); const db0 = f.registry(); storePreparedSet(db0, { preparedId: prepared.preparedId, parentSessionFile: parent, status: prepared.status, order: prepared.order, repositories: prepared.repositories, createdAt: prepared.createdAt }); db0.close();
+    const prepared = prepareConflict(f);
     writeFileSync(path.join(f.runtimeRoot, "prepared", prepared.preparedId, "prepared.json"), JSON.stringify({ ...prepared, parentSessionFile: "/tampered", repositories: [] }));
     const input = path.join(f.root, "decision.txt"); writeFileSync(input, "decision\n");
     const started = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "integration", preparedId: prepared.preparedId, taskIds: ["personal-test"], additionalInputs: [input] }] }));
@@ -842,6 +848,93 @@ function liveProvision(onProvision?: (reference: WorkerSandboxReference, runtime
     return { ...runtime, provisionGeneration: LIVE_GENERATION, provisionEvidenceSha256: "9".repeat(64) };
   };
 }
+
+for (const role of ["review", "integration"] as const) {
+  test(`enrolled Neon ${role} reaches provisioning and host launch on start and resume`, async () => {
+    const agentDir = realpathSync(await mkdtemp(path.join(tmpdir(), "pi-role-login-")));
+    const previous = process.env.PI_CODING_AGENT_DIR;
+    const credentialSource = path.join(agentDir, "agy-login.abc123");
+    const provisioned: string[] = [];
+    const models = [{ ...model("agy", "gemini-4-neon"), api: "agy-acp-primary" } as Model<Api>];
+    if (role === "review") models.push(model("openai-codex", "gpt-6.3-astra"));
+    const f = await fixture({ models, sandboxRelease: personalAgyRelease(), extraDependencies: {
+      provisionManagedPersonalAgy: liveProvision((reference, runtime) => {
+        assert.deepEqual(runtime.liveTrial, { account: "pi-login", egress: "sandbox-guest-network", role });
+        assert.equal(Boolean(reference.reviewOverlay?.setupEvidenceSha256), role === "review");
+        assert.ok(reference.mounts.some(mount => mount.source === credentialSource && mount.readOnly));
+        provisioned.push(runtime.runId);
+      })
+    } });
+    try {
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      writeFakeSealedSource(credentialSource, "synthetic-only");
+      writeFileSync(path.join(agentDir, "agy-primary.json"), JSON.stringify({ version: 1, agy: "/usr/local/bin/agy", credentialSource }), { mode: 0o600 });
+      bindWorkerAgySession(f.session.getSessionId(), workerAgyLogin(agentDir)!.identitySha256);
+      let request;
+      if (role === "review") {
+        const subject = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "subject" }] }));
+        await f.event("turn_end");
+        await complete(f, subject);
+        request = { action: "start", role, reviewedRunId: subject.runId };
+      } else {
+        request = { action: "start", role, preparedId: prepareConflict(f).preparedId, taskIds: ["personal-test"] };
+      }
+      const start = receipt(await f.call("worker_run", { runs: [request] }));
+      for (const resume of [false, true]) {
+        const run = resume ? receipt(await f.call("worker_run", { runs: [{ action: "resume", workerId: start.workerId, instructions: "continue" }] })) : start;
+        await f.event("turn_end");
+        assert.equal(provisioned.at(-1), run.runId);
+        const launch = f.launches.find(value => value.record.runId === run.runId);
+        assert.ok(launch);
+        assert.equal(launch.record.role, role);
+        assert.equal(launch.record.modelSelection, "agy/gemini-4-neon:high");
+        const selection = JSON.parse(verifiedPersonalAgyEnvironment(launch.record, launch.runtime.sandbox));
+        assert.equal(selection.liveTrial.role, role);
+        assert.equal(selection.model, "gemini-4-neon");
+        await complete(f, run, { outcome: "needs_input", summary: "decision required", question: "Which policy?" });
+      }
+      assert.equal(provisioned.length, 2);
+      // Simulate registry role drift after preflight. An enrolled route must not
+      // fall through to the work-only trial rule or mount the source in a guest.
+      const changed = receipt(await f.call("worker_run", { runs: [{ action: "resume", workerId: start.workerId, instructions: "continue" }] }));
+      const db = f.registry();
+      try {
+        db.database.prepare("UPDATE workers SET role=? WHERE worker_id=?").run(role === "review" ? "integration" : "review", start.workerId);
+        await f.event("turn_end");
+        const failed = getWorkerRun(db, start.workerId, changed.runId)!;
+        assert.equal(failed.outcome, "failed");
+        assert.match(failed.errors[0]!.message, /Enrolled agy role mismatch/);
+      } finally { db.close(); }
+      assert.ok(!f.created.includes(changed.runId));
+      assert.equal(provisioned.length, 2);
+    } finally {
+      bindWorkerAgySession(f.session.getSessionId(), undefined);
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+      await f.close();
+      rmSync(agentDir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("synthetic and dedicated live trials cannot launch reviewers", async () => {
+  const live = liveInputs("pi-review-trial-");
+  const synthetic = writeSyntheticAgyFixture(path.join(live.root, "synthetic"), { cli: true });
+  let useSynthetic = true;
+  const f = await fixture({ sandboxRelease: personalAgyRelease(), extraDependencies: {
+    selectManagedPersonalAgy: run => run.role !== "review" ? undefined : useSynthetic
+      ? { version: 1, mode: "personal-free-synthetic", workerId: run.workerId, runId: run.runId, fixture: synthetic }
+      : liveTrialSelection(run, live.source, live.read)
+  } });
+  try {
+    const subject = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "subject" }] }));
+    await f.event("turn_end"); await complete(f, subject);
+    for (useSynthetic of [true, false]) {
+      await assert.rejects(f.call("worker_run", { runs: [{ action: "start", role: "review", reviewedRunId: subject.runId }] }), /only admitted for work runs/);
+      await f.event("turn_end");
+      assert.deepEqual(f.created, [subject.runId]);
+    }
+  } finally { await f.close(); rmSync(live.root, { recursive: true, force: true }); }
+});
 
 test("live trial: the dedicated source is mounted read-only beside a synthetic-only snapshot, with no credential bytes on the host", async () => {
   const live = liveInputs("pi-live-mount-host-");
