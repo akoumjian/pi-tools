@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { HostAgySession } from "./primary-session.js";
 import { constants } from "node:fs";
 import { access, chmod, lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -131,7 +132,7 @@ export async function prepareIsolatedAgyLaunch(input: {
   catalog: string[];
   processToken: string;
   /** Explicit host demo only. Network remains unshared; the private socket is the sole egress. */
-  localEgress?: { socket: string; adapter: string; cliSeed?: string; enrolledRoot?: string };
+  localEgress?: { socket: string; adapter: string; cliSeed?: string; enrolledRoot?: string; lease?: HostAgySession };
   /** Full-profile host adapter only: Pi's final system message, already rendered for a regular provider. */
   systemPrompt?: string;
 }): Promise<IsolatedAgyLaunch> {
@@ -232,6 +233,10 @@ export async function prepareIsolatedAgyLaunch(input: {
     noAncestor.push(cliSeed);
     noDescendant.push(cliSeed);
   }
+  if (local?.lease && (!profile || !cliSeed || !keyring || !(local.lease instanceof HostAgySession))) throw new Error("Invalid durable agy launch.");
+  // External dedicated seals already passed the stricter non-enrolled path exclusions above.
+  const persisted = local?.lease?.authorizeMount(enrolled ?? (cliSeed && path.dirname(cliSeed)), keyring);
+  const writableCli = persisted ?? cliState;
   const runtime: string[] = [];
   for (const entry of config.runtimeReadOnlyPaths) {
     const resolved = await requireCanonical(entry, "runtime path", "runtime");
@@ -296,6 +301,7 @@ export async function prepareIsolatedAgyLaunch(input: {
       "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try",
       ...(sandboxNetwork ? [] : ["--unshare-net"]),
       "--die-with-parent", "--new-session", "--clearenv",
+      ...(persisted ? ["--sync-fd", "4"] : []),
       "--setenv", "HOME", SANDBOX_HOME,
       "--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin",
       "--setenv", "TMPDIR", "/tmp",
@@ -307,7 +313,7 @@ export async function prepareIsolatedAgyLaunch(input: {
       "--ro-bind", input.agyCommand, input.agyCommand,
       "--dir", "/run/agy",
       "--dir", `${SANDBOX_HOME}/.gemini`,
-      ...(cliState ? ["--bind", cliState, `${SANDBOX_HOME}/.gemini/antigravity-cli`] : ["--dir", `${SANDBOX_HOME}/.gemini/antigravity-cli`]),
+      ...(writableCli ? ["--bind", writableCli, `${SANDBOX_HOME}/.gemini/antigravity-cli`] : ["--dir", `${SANDBOX_HOME}/.gemini/antigravity-cli`]),
       "--ro-bind", configDir, `${SANDBOX_HOME}/.gemini/config`,
       ...(hasTools || local ? ["--ro-bind", nodePath, `${BRIDGE_DIR}/node`] : []),
       ...(hasTools ? ["--ro-bind", proxyPath!, `${BRIDGE_DIR}/mcp-proxy.mjs`, "--ro-bind", bridgeSocket!, `${BRIDGE_DIR}/bridge.sock`] : []),
@@ -315,11 +321,11 @@ export async function prepareIsolatedAgyLaunch(input: {
       "--ro-bind", agents, `${ISOLATED_AGY_SESSION_CWD}/.agents`,
       ...keyringMounts,
       ...networkMounts,
-      ...(cliSeed ? ["--ro-bind", cliSeed, "/run/agy/cli-seed"] : []),
+      ...(cliSeed && !persisted ? ["--ro-bind", cliSeed, "/run/agy/cli-seed"] : []),
       "--chdir", ISOLATED_AGY_SESSION_CWD,
       "--", ...(local ? [`${BRIDGE_DIR}/node`, `${BRIDGE_DIR}/egress.mjs`, "inside"] : []),
       ...(keyring ? ["/usr/bin/dbus-run-session", "--config-file", `${KEYRING_DIR}/bus.conf`, "--", "/bin/sh", "-c",
-        (cliSeed ? `umask 077\ncp -R --no-preserve=mode,ownership /run/agy/cli-seed/. "$HOME/.gemini/antigravity-cli" || exit 1\n` : "") + KEYRING_ENTRYPOINT,
+        (cliSeed && !persisted ? `umask 077\ncp -R --no-preserve=mode,ownership /run/agy/cli-seed/. "$HOME/.gemini/antigravity-cli" || exit 1\n` : "") + KEYRING_ENTRYPOINT,
         "agy-keyring"] : []),
       ...agentCommand
     ];

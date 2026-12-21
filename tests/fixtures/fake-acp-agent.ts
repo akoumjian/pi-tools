@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import {
   PROTOCOL_VERSION,
@@ -79,6 +79,7 @@ type Session = {
   completionPromptCount: number;
   completionBehavior?: { rejectAt?: number; exitAt?: number; delayMs?: number };
 };
+const exitMarker = process.argv[2];
 const sessions = new Map<string, Session>();
 let nextSession = 1;
 let connectionClient: AgentContext | undefined;
@@ -144,7 +145,15 @@ app.onRequest(methods.agent.session.prompt, async ({ params, client }) => {
     }
     session.completionBehavior = plan.completionBehavior;
     if (plan.helper) await spawnHelper(plan.helper.marker, plan.helper.ignoreTerm === true);
-    if (plan.hang) await new Promise<void>((resolve) => { session.releaseHang = resolve; });
+    if (plan.hang) {
+      await new Promise<void>((resolve) => {
+        session.releaseHang = resolve;
+        if (exitMarker) writeFileSync(`${exitMarker}.active`, String(process.pid));
+      });
+      // Only cancel or close releases the hang. Both close MCP, so don't
+      // fall through to tools/list on a stream that has already ended.
+      return { stopReason: "cancelled" };
+    }
     if (plan.exitDuringCall) {
       void session.mcp.request("tools/call", {
         name: plan.exitDuringCall.name,
@@ -206,6 +215,7 @@ app.onRequest(methods.agent.session.close, async ({ params }) => {
 });
 app.onNotification(methods.agent.session.cancel, async ({ params }) => {
   const session = sessions.get(params.sessionId);
+  if (exitMarker && session?.promptActive && session.releaseHang) writeFileSync(`${exitMarker}.cancelled`, String(process.pid));
   session?.releaseHang?.();
   session?.mcp.close();
 });
@@ -236,6 +246,5 @@ const stream = ndJsonStream(
 const connection = app.connect(stream);
 await connection.closed;
 for (const session of sessions.values()) session.mcp.close();
-const exitMarker = process.argv[2];
-if (exitMarker) await import("node:fs/promises").then(({ writeFile }) => writeFile(exitMarker, "closed\n"));
+if (exitMarker) writeFileSync(exitMarker, "closed\n");
 void connectionClient;

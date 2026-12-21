@@ -888,6 +888,9 @@ for (const role of ["review", "integration"] as const) {
         assert.ok(launch);
         assert.equal(launch.record.role, role);
         assert.equal(launch.record.modelSelection, "agy/gemini-4-neon:high");
+        assert.equal(launch.record.nativeAgy?.initial, !resume);
+        assert.match(launch.record.nativeAgy?.identity ?? "", /^[a-f0-9]{64}$/);
+        assert.equal(launch.record.nativeAgy?.identity, f.launches.find(value => value.record.runId === start.runId)?.record.nativeAgy?.identity);
         const selection = JSON.parse(verifiedPersonalAgyEnvironment(launch.record, launch.runtime.sandbox));
         assert.equal(selection.liveTrial.role, role);
         assert.equal(selection.model, "gemini-4-neon");

@@ -8,7 +8,7 @@ import { startManagedAsyncJob, type ManagedAsyncJobHandle } from "../async-shell
 import { resolveExecutable } from "../_shared/executable.js";
 import { assertSubagentRouteAllowed } from "../_shared/model-spec.js";
 import { asyncJobTokenProcessIds } from "../_shared/async-job.js";
-import { AGY_PRIMARY_PROVIDER, MANAGED_AGY_PRIMARY_ROUTE_ENV, assertManagedAgyPrimaryRoute } from "../_shared/agy-primary-route.js";
+import { AGY_PRIMARY_PROVIDER, MANAGED_AGY_PRIMARY_ROUTE_ENV, WORKER_AGY_SESSION_ENV, assertManagedAgyPrimaryRoute, type WorkerAgyBinding, type WorkerAgySession } from "../_shared/agy-primary-route.js";
 import { workerHostJobIdentity } from "../_shared/worker-host-job.js";
 import type { WorkerRole } from "./registry.js";
 import type { WorkerSandboxReference } from "./sandbox.js";
@@ -21,6 +21,7 @@ export type WorkerLaunchRecord = {
   taskIds: string[]; role: WorkerRole; modelSelection: string; cacheLineage?: WorkerCacheLineageRecord;
   /** Host-provisioned private agy selection; only ever set for an exact selected run. */
   personalAgy?: ManagedPersonalAgyGuestSelection;
+  nativeAgy?: WorkerAgyBinding;
 };
 export type WorkerRuntimeProvenance = { protocolVersion: 1; sandboxName: string; creationNonce: string; piRevision: string; profileRevision: string; piToolsRevision: string; piDocparserRevision: string; stagedLockSha256: string; resourceManifestSha256: string; runtimeProvenanceSha256: string; imageDigest: string; kitSha256: string; sbxVersion: "v0.49.1"; sbxBuildCommit: string; inspectEvidenceSha256: string; sbxVersionEvidenceSha256: string; extensionPaths: string[]; capabilities?: WorkerGuestCapabilities; observedSandboxId?: string; observedRuntimeSha256: string };
 export type WorkerHostConfig = {
@@ -75,7 +76,8 @@ export function launchWorkerHost(api: ExtensionAPI, context: ExtensionContext, i
     PI_WORKER_STATE_ROOT: config.workerRoot, PI_WORKER_ASYNC_JOB_ROOT: config.asyncJobRoot, PI_WORKER_TASK_IDS: JSON.stringify(config.taskIds), PI_WORKER_ROLE: config.role,
     PI_WORKER_RUNTIME_PROVENANCE: JSON.stringify(runtimeProvenance), ...(config.cacheLineage ? { PI_WORKER_CACHE_LINEAGE: JSON.stringify(config.cacheLineage) } : {}),
     ...(personalAgy ? { [MANAGED_PERSONAL_AGY_ENV]: personalAgy } : {}),
-    ...(primaryRoute ? { [MANAGED_AGY_PRIMARY_ROUTE_ENV]: primaryRoute } : {})
+    ...(primaryRoute ? { [MANAGED_AGY_PRIMARY_ROUTE_ENV]: primaryRoute } : {}),
+    ...workerAgySessionEnvironment(record)
   };
   const launchManifestText = `${JSON.stringify({ version: 1, sbxPath: config.sbxPath, sandbox: config.sandbox, guestEnvironment }, null, 2)}\n`;
   config.launchManifestSha256 = createHash("sha256").update(launchManifestText).digest("hex");
@@ -108,6 +110,19 @@ export function managedAgyPrimaryWorkerRoute(selection: string, role: WorkerRole
   assertManagedAgyPrimaryRoute(selection, role);
   if (!provisioned) throw new Error("agy primary requires an explicitly selected and attested dedicated agy runtime.");
   return selection;
+}
+
+export function workerAgySessionEnvironment(record: WorkerLaunchRecord): Record<string, string> {
+  const { nativeAgy, personalAgy, workerId, runId, sessionId, sessionFile, role, modelSelection: route } = record;
+  if (!personalAgy || !("liveTrial" in personalAgy) || !isEnrolledAgyIntent(personalAgy.liveTrial)) {
+    if (nativeAgy) throw new Error("Unexpected durable agy worker binding.");
+    return {};
+  }
+  if (!nativeAgy || !/^[a-f0-9]{64}$/.test(nativeAgy.identity) || typeof nativeAgy.initial !== "boolean") {
+    throw new Error("Missing durable agy worker binding.");
+  }
+  const scope: WorkerAgySession = { identity: nativeAgy.identity, initial: nativeAgy.initial, workerId, runId, sessionId, sessionFile, role, route };
+  return { [WORKER_AGY_SESSION_ENV]: JSON.stringify(scope) };
 }
 
 /** The guest selection is delivered only through this hash-bound launch manifest, for the exact attested run. */

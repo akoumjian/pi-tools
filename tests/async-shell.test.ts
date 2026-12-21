@@ -9,6 +9,7 @@ import path from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, ExtensionToolContext, Theme, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { heldNativeQueue } from "./fixtures/held-native-queue.js";
 import asyncShellExtension, {
   ASYNC_SHELL_ACTIVITY_STATUS_KEY,
   activeAsyncShellJobCount,
@@ -64,7 +65,7 @@ function createContext(cwd: string, isIdle: boolean | (() => boolean) = true): E
   } as ExtensionContext);
 }
 
-function createFakeApi(): FakeApi {
+function createFakeApi(deliver?: ExtensionAPI["sendMessage"]): FakeApi {
   const registeredTools: ToolDefinition[] = [];
   const sentMessages: SentMessage[] = [];
   const commands = new Map<string, { description: string; handler: Function }>();
@@ -89,8 +90,9 @@ function createFakeApi(): FakeApi {
         await handler(data, context);
       }
     },
-    sendMessage(message: unknown, options: unknown): void {
+    sendMessage(message: Parameters<ExtensionAPI["sendMessage"]>[0], options: Parameters<ExtensionAPI["sendMessage"]>[1]): void {
       sentMessages.push({ message, options });
+      deliver?.(message, options);
     }
   };
   return fake as unknown as FakeApi;
@@ -1544,6 +1546,32 @@ test("shell_start batches deferred completions by the requested delivery mode an
   });
 });
 
+
+test("a real async-shell completion remains claimed and inspectable in a held native queue", async () => {
+  await withTempDir(async dir => {
+    const held = await heldNativeQueue(dir);
+    try {
+      const api = createFakeApi(held.send);
+      asyncShellExtension(api);
+      const context = createContext(dir);
+      await api.emit("session_start", { type: "session_start" }, context);
+      const shellStart = required(api.registeredTools.find(tool => tool.name === "shell_start"), "shell_start tool");
+      const controller = new AbortController();
+      const escape = setTimeout(() => controller.abort(), 100);
+      await shellStart.execute!("held", { commands: [{ command: "sleep 2", cwd: dir }] } as never, controller.signal, undefined, context).finally(() => clearTimeout(escape));
+      for (let attempt = 0; attempt < 200 && !api.sentMessages.length; attempt++) await delay(25);
+      assert.equal(api.sentMessages.length, 1);
+      const notice = api.sentMessages[0]!;
+      assert.deepEqual(notice.options, { triggerTurn: true, deliverAs: "steer" });
+      held.verify("async-shell", notice.message);
+      await api.emit("agent_end", { type: "agent_end", messages: [] }, context);
+      assert.equal(api.sentMessages.length, 1);
+      assert.match(await buildAsyncShellStatusText(context), /1 claimed in 1 unreceipted batch/);
+      const { logDir } = (notice.message as {details: { logDir: string }}).details;
+      assert.equal(JSON.parse(await readFile(path.join(logDir, "meta.json"), "utf8")).completionNotified, false);
+    } finally { held.session.dispose(); }
+  });
+});
 
 test("Escape-style agent interruption preserves a queued completion without replaying its accepted send", async () => {
   await withTempDir(async (dir) => {

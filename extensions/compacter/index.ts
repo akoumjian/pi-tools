@@ -1,4 +1,4 @@
-import { isAgyPrimaryModel } from "../_shared/agy-primary-route.js";
+import { AGY_CONTEXT_NOTICE, isAgyPrimaryModel } from "../_shared/agy-primary-route.js";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { normalizeContext, type Api, type AssistantMessage, type Model, type Provider, type ProviderHeaders, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import {
@@ -176,7 +176,8 @@ let manualRun: ManualCompacterRun | undefined;
 
 export default function compacterExtension(api: ExtensionAPI): void {
   api.on("session_before_compact", async (event, context) => {
-    if (!runtimeEnabled && !manualRun) {
+    // The agy provider owns its veto, regardless of extension load order.
+    if (isAgyPrimaryModel(context.model) || (!runtimeEnabled && !manualRun)) {
       return undefined;
     }
 
@@ -239,6 +240,7 @@ async function runManualCompacterCommand(args: Extract<CompacterCommandArgs, { a
     return;
   }
 
+  if (isAgyPrimaryModel(context.model)) return context.ui.notify(AGY_CONTEXT_NOTICE, "info");
   await context.waitForIdle();
   const request: ManualCompacterRun = { model: args.model };
   manualRun = request;
@@ -274,7 +276,6 @@ async function runCompacter(
   context: ExtensionContext,
   api: ExtensionAPI
 ): Promise<CompactionResult<CompacterDetails>> {
-  if (isAgyPrimaryModel(context.model)) throw new Error("Compacter is unavailable in an agy-only session.");
   const resolved = resolveExtensionModel({
     registry: context.modelRegistry,
     requested: manualRun?.model,

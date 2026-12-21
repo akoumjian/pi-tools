@@ -19,6 +19,8 @@ import { abortErrorFromSignal, settleAllOrThrow, terminateProcessOnAbort, throwI
 import { registerCommandWithAliases } from "../_shared/deprecated-command.js";
 import { resolveExecutable } from "../_shared/executable.js";
 import { RetainedToolOutputSchemas } from "../_shared/tool-output.js";
+import { isAgyPrimaryModel } from "../_shared/agy-primary-route.js";
+import { isResultPage, MAX_BATCH_ITEMS, MAX_READ_BODY_BYTES, MAX_SEARCH_BYTES, resultPageReader } from "../_shared/tool-result-pages.js";
 import { inputJsonSchemaGuideline, outputJsonSchemaGuideline } from "../_shared/tool-prompt.js";
 
 type ReadLineContinuation = {
@@ -236,9 +238,7 @@ type ReplacementResult = {
   ranges: LineRange[];
 };
 
-const MAX_SEARCH_BYTES = 120 * 1024;
 const MAX_SEARCH_STDERR_BYTES = 16 * 1024;
-const MAX_BATCH_ITEMS = 24;
 const MAX_READ_MANY_IMAGES = 20;
 const MAX_READ_MANY_IMAGE_BASE64_BYTES = 18 * 1024 * 1024;
 
@@ -252,8 +252,8 @@ export type ReadManyLimits = {
 
 const DEFAULT_READ_MANY_LIMITS: ReadManyLimits = {
   maxLinesPerFile: 2_000,
-  maxBytesPerFile: 50 * 1024,
-  maxBytesPerBatch: 50 * 1024,
+  maxBytesPerFile: MAX_READ_BODY_BYTES,
+  maxBytesPerBatch: MAX_READ_BODY_BYTES,
   maxResultBytes: 128 * 1024,
   maxPreviewLineChars: 500
 };
@@ -477,6 +477,7 @@ function registerDisabledBashTool(api: ExtensionAPI): void {
 }
 
 function registerBatchTools(api: ExtensionAPI): void {
+  const readPage = resultPageReader(api);
   api.registerTool(defineTool({
     name: "read_many",
     label: "Read Many",
@@ -496,7 +497,20 @@ function registerBatchTools(api: ExtensionAPI): void {
     parameters: ReadManyParams,
     executionMode: "parallel",
     renderShell: "self",
-    async execute(_toolCallId, params, signal, _onUpdate, context): Promise<AgentToolResult<ReadManyDetails>> {
+    async execute(toolCallId, params, signal, _onUpdate, context): Promise<AgentToolResult<ReadManyDetails>> {
+      if (params.files.some(isResultPage)) {
+        throwIfAborted(signal);
+        const file = params.files[0];
+        const page = file && params.files.length === 1 && isReadCursorItem(file) && isAgyPrimaryModel(context.model) &&
+          readPage(context.sessionManager.getSessionId(), context.model!.id, toolCallId, file);
+        if (!page) throw new Error("Invalid or expired Pi result continuation. Use the exact single-file cursor during the original agy turn.");
+        const { byteStart, byteEndExclusive, totalBytes, continuation, text } = page;
+        return { content: [{ type: "text", text }], details: { files: [{
+          kind: "text", mode: "bytes", path: file.path, resolvedPath: file.path, byteStart, byteEndExclusive, previewLines: [],
+          truncation: { truncated: !!continuation, truncatedBy: continuation ? "bytes" : null, partialLine: true,
+            totalBytes, outputBytes: byteEndExclusive - byteStart, totalLines: 1, outputLines: 1, ...(continuation ? { continuation } : {}) }
+        }] } };
+      }
       return readMany(context, params, signal);
     },
     renderCall(args, theme) {

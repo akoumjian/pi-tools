@@ -275,16 +275,22 @@ test("fake ACP session receives fast and delayed trusted completion events after
 test("post-success deadline preserves initial ACP text and labels late work pending without retry", async () => {
   const piSessionId = "pi-late-fixture";
   const pending = routedHandleTool({ name: "late_handle", piSessionId, id: "run-late", settle: "never" });
+  const timeoutMinutes = 0.02;
+  const started = performance.now();
   const result = await runAcpDelegate(
     fakeApi(new Set([pending.name])),
     pipelineContext([pending], [], undefined, piSessionId),
-    { prompt: JSON.stringify({ calls: [{ name: pending.name }] }), timeoutMinutes: 0.02 },
+    { prompt: JSON.stringify({ calls: [{ name: pending.name }] }), timeoutMinutes },
     undefined,
     { command: process.execPath, args: [fakeAgent] }
   );
   const text = result.content[0]?.type === "text" ? result.content[0].text : "";
   assert.match(text, /run-late queued/, "confirmed initial output is retained");
-  assert.match(text, /overall delegation deadline expired/);
+  // Either timer can win at the same deadline. Allow 10 ms of timer granularity;
+  // the separate arithmetic test checks clipping, which the overall timer can mask.
+  assert.match(text, /the overall delegation deadline expired during post-turn completion handling|the fixed post-first-turn completion window expired \(30 seconds maximum, clipped to the overall deadline\)/);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed >= timeoutMinutes * 60_000 - 10 && elapsed < 10_000, `expected the clipped 1.2 s deadline, observed ${elapsed} ms`);
   assert.match(text, /worker:run-late \(pending\)/);
   assert.match(text, /Ordinary Pi completion notices and full logs remain available/);
   assert.match(text, /Nothing was automatically retried/);
@@ -743,6 +749,96 @@ test("ACP one-time matches are bounded to the private bridge and active turn", (
   assert.equal(first.acknowledge(request("aborted")).outcome.outcome, "cancelled");
 });
 
+test("ACP grants survive long prompts without forgetting old or refused IDs", () => {
+  const lifetime = new AbortController();
+  const gate = createPiToolPermission("private", () => ["read", "write"], lifetime.signal);
+  const ask = (id: string, name = "mcp_private_read", sessionId = "session") => gate.acknowledge({
+    sessionId, toolCall: { toolCallId: id, name },
+    options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }]
+  }).outcome.outcome;
+  try {
+    gate.beginTurn("session");
+    assert.equal(ask("foreign", undefined, "other"), "cancelled");
+    assert.equal(ask("native", "run_command"), "cancelled");
+    assert.equal(ask("other-bridge", "mcp_other_read"), "cancelled");
+    assert.equal(ask("x".repeat(257)), "cancelled");
+    // IDs are opaque, not ordered numbers or NUL-terminated / normalized text.
+    for (const id of ["z", "a", "a\0", "a\0b", "\ud800", "\ud801", "\ufffd"]) {
+      assert.equal(ask(id), "selected");
+      assert.equal(ask(id), "cancelled");
+      assert.equal(gate.consume("read"), true);
+    }
+    // Keep the in-flight ceiling, and consume out of order by exact route, once each.
+    assert.equal(ask("write", "mcp_private_write"), "selected");
+    for (let i = 0; i < 15; ++i) assert.equal(ask(`pending-${i}`), "selected");
+    assert.equal(ask("full"), "cancelled");
+    assert.equal(gate.consume("read"), true);
+    assert.equal(ask("full"), "cancelled");
+    assert.equal(gate.consume("write"), true);
+    assert.equal(gate.consume("write"), false);
+    gate.finishTurn();
+    for (const [turn, count] of [600, 300, 300].entries()) {
+      gate.beginTurn("session");
+      assert.equal(gate.consume("read"), false);
+      for (let i = 0; i < count; ++i) {
+        const id = `${turn}-${i}`;
+        assert.equal(ask(id), "selected", id);
+        assert.equal(gate.consume("read"), true);
+        assert.equal(gate.consume("read"), false);
+      }
+      for (const id of ["a", "native", "other-bridge", "pending-14", "full", "write", "0-0"]) {
+        assert.equal(ask(id), "cancelled", id);
+      }
+      gate.finishTurn();
+    }
+    gate.beginTurn("session");
+    assert.equal(ask("final"), "selected");
+  } finally { lifetime.abort(); }
+  assert.equal(gate.consume("read"), false);
+  gate.beginTurn("session");
+  assert.equal(ask("later"), "cancelled");
+});
+
+test("ACP replay storage failure revokes pending grants and cannot reset the history", (t) => {
+  const sqlite = process.getBuiltinModule("node:sqlite") as typeof import("node:sqlite");
+  const lifetime = new AbortController();
+  const gate = createPiToolPermission("private", () => ["read"], lifetime.signal);
+  const ask = (id: string) => gate.acknowledge({
+    sessionId: "s", toolCall: { toolCallId: id, name: "mcp_private_read" },
+    options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }]
+  }).outcome.outcome;
+  try {
+    gate.beginTurn("s");
+    assert.equal(ask("first"), "selected");
+    const fault = t.mock.method(sqlite.StatementSync.prototype, "run", () => { throw new Error("storage failure"); });
+    assert.throws(() => ask("second"), /ACP tool routing closed/);
+    fault.mock.restore();
+    assert.equal(gate.consume("read"), false);
+    gate.beginTurn("s");
+    assert.equal(ask("first"), "cancelled");
+    assert.equal(ask("third"), "cancelled");
+  } finally { lifetime.abort(); }
+});
+
+test("a flood of denied ACP IDs cannot exhaust routing or bypass Pi approval", async () => {
+  const active = new Set(["blocked"]);
+  const calls: string[] = [];
+  const request = { id: "live", tool: "blocked", dispatch: [{ name: "blocked" }] };
+  const permissions = [
+    ...Array.from({ length: 520 }, (_, i) => ({ id: `denied-${i}`, reportedName: "run_command" })),
+    { ...request, id: "denied-0" }, request, request
+  ];
+  const result = await runAcpDelegate(fakeApi(active), context(active, calls),
+    { prompt: JSON.stringify({ permissions }), timeoutMinutes: 1 }, undefined,
+    { command: process.execPath, args: [fakeAgent], permissionPolicy: "agy-pi-tools" });
+  const responses = JSON.parse(result.content[0]?.type === "text" ? result.content[0].text : "").permissions;
+  assert.equal(responses.length, permissions.length);
+  assert.deepEqual(calls, ["blocked"]);
+  assert.match(responses[520].dispatch[0].content[0].text, /no one-time ACP routing grant/);
+  assert.match(responses[521].dispatch[0].content[0].text, /blocked by Pi tool_call approval hook/);
+  assert.match(responses[522].dispatch[0].content[0].text, /no one-time ACP routing grant/);
+});
+
 test("scoped ACP acknowledgement reaches real Pi checks, not execution approval", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "pi-acp-permission-"));
   const fixture = path.join(root, "readable.txt");
@@ -1082,7 +1178,7 @@ test("ACP spawn failure with no assigned PID settles ownership cleanup", async (
   );
 });
 
-test("aborting delegation cancels and reaps the fake ACP process", async () => {
+test("aborting delegation cancels and reaps the fake ACP process", async (t) => {
   const active = new Set(["echo"]);
   const registered: ToolDefinition[] = [];
   const definition = createAcpDelegateTool(fakeApi(active, registered));
@@ -1092,22 +1188,30 @@ test("aborting delegation cancels and reaps the fake ACP process", async () => {
     command: process.env.PI_ACP_AGENT_COMMAND,
     args: process.env.PI_ACP_AGENT_ARGS
   };
-  process.env.PI_ACP_AGENT_COMMAND = process.execPath;
-  process.env.PI_ACP_AGENT_ARGS = JSON.stringify([fakeAgent, marker]);
-  const controller = new AbortController();
-  setTimeout(() => controller.abort(new Error("test cancellation")), 150).unref();
-  try {
-    await assert.rejects(
-      definition.execute("delegate-cancel", { prompt: JSON.stringify({ hang: true }), timeoutMinutes: 1 }, controller.signal, undefined, context(active, [], "pi-cancel-reap")),
-      /test cancellation/
-    );
-    await waitForFile(marker, 2_000);
-    assert.equal(await readFile(marker, "utf8"), "closed\n");
-    assert.equal(acpDelegateActivityStatus("pi-cancel-reap").total, 0, "cancellation releases ownership only after bounded ACP teardown");
-  } finally {
+  t.after(async () => {
     previous.command === undefined ? delete process.env.PI_ACP_AGENT_COMMAND : process.env.PI_ACP_AGENT_COMMAND = previous.command;
     previous.args === undefined ? delete process.env.PI_ACP_AGENT_ARGS : process.env.PI_ACP_AGENT_ARGS = previous.args;
     await rm(temp, { recursive: true, force: true });
+  });
+  process.env.PI_ACP_AGENT_COMMAND = process.execPath;
+  process.env.PI_ACP_AGENT_ARGS = JSON.stringify([fakeAgent, marker]);
+  const controller = new AbortController();
+  const pending = definition.execute("delegate-cancel", { prompt: JSON.stringify({ hang: true }), timeoutMinutes: 1 }, controller.signal, undefined, context(active, [], "pi-cancel-reap"));
+  try {
+    await Promise.race([pending, waitForFile(`${marker}.active`, 10_000, controller.signal)]);
+    assert.equal(acpDelegateActivityStatus("pi-cancel-reap").active, 1);
+    controller.abort(new Error("test cancellation"));
+    await assert.rejects(pending, /test cancellation/);
+    await waitForFile(marker, 2_000);
+    assert.equal(await readFile(marker, "utf8"), "closed\n");
+    const pid = Number(await readFile(`${marker}.active`, "utf8"));
+    assert.ok(Number.isSafeInteger(pid) && pid > 0);
+    assert.equal(await readFile(`${marker}.cancelled`, "utf8"), String(pid), "the active prompt received session/cancel");
+    assert.equal(isProcessAlive(pid), false, "the active fake ACP process was reaped");
+    assert.equal(acpDelegateActivityStatus("pi-cancel-reap").total, 0, "cancellation releases ownership only after bounded ACP teardown");
+  } finally {
+    controller.abort();
+    await pending.catch(() => undefined);
   }
 });
 
@@ -1178,9 +1282,10 @@ function isProcessAlive(pid: number): boolean {
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 }
 
-async function waitForFile(file: string, timeoutMs: number): Promise<void> {
+async function waitForFile(file: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     try { await access(file); return; }
     catch { await new Promise((resolve) => setTimeout(resolve, 25)); }
   }

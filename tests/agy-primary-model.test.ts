@@ -20,6 +20,7 @@ import {
 import {
   createAgentSession,
   DefaultResourceLoader,
+  estimateTokens,
   defineTool,
   ModelRuntime,
   SessionManager,
@@ -38,6 +39,10 @@ import {
 } from "../extensions/acp-agent/primary-model.js";
 
 import { forkWorkerSession } from "../extensions/worker/session.js";
+import { WorkerReviewResultSubmitParams, validateWorkerResultInput } from "../extensions/worker/contract.js";
+import nativeToolsExtension from "../extensions/native-tools/index.js";
+import asyncShellExtension from "../extensions/async-shell/index.js";
+import { MAX_PAGE_SOURCE_BYTES } from "../extensions/_shared/tool-result-pages.js";
 
 const fakeAgy = fileURLToPath(new URL("./fixtures/primary-fake-agy.js", import.meta.url));
 
@@ -238,6 +243,190 @@ test("the same ACP prompt receives top-level Pi results; denied writes do not ex
   } finally { await h.close(); }
 });
 
+test("a 190612-byte Pi tool result is retrieved intact via top-level read_many with no replay", () => checkPages("original"));
+test("a result over 1 MiB crosses the MCP proxy in more than 12 pages; its cursor expires on the same session", { timeout: 30_000 }, () => checkPages("large"));
+test("Pi cancellation after 13 pages stops retrieval and prevents session reuse", { timeout: 30_000 }, () => checkPages("cancel"));
+
+async function checkPages(mode: "original" | "large" | "cancel") {
+  const content = [{ type: "text" as const, text: "" }];
+  content[0]!.text = mode === "original" ? "x".repeat(190_612 - Buffer.byteLength(JSON.stringify(content))) : "🗺\t\"\\\n".repeat(90_000);
+  const original = JSON.stringify(content);
+  const bytes = Buffer.byteLength(original);
+  if (mode === "original") assert.equal(bytes, 190_612);
+  else assert.ok(bytes > 1_048_576);
+  const calls: string[] = [];
+  let executions = 0;
+  const h = await harness({ ...DEFAULT_SCENARIO, useMcpProxy: true }, {
+    relay: "active", tools: ["search_many", "read_many", "worker_result_submit"],
+    configure(api) {
+      nativeToolsExtension(api);
+      api.registerTool(defineTool({
+        name: "worker_result_submit", label: "Submit", description: "fixture only", exposure: "model-only",
+        parameters: Type.Object({ outcome: Type.Literal("completed") }),
+        async execute() { return { content: [{ type: "text", text: "typed fixture accepted" }], details: {} }; }
+      }));
+      api.on("tool_call", event => {
+        assert.equal(event.parentToolCallId, undefined);
+        calls.push(event.toolName);
+      });
+      api.on("tool_result", event => {
+        if (event.toolName === "search_many") { executions++; return { content }; }
+      });
+    }
+  });
+  try {
+    await h.session.setModel(h.agy(HYDROGEN.id));
+    h.session.setThinkingLevel("high");
+    if (mode === "cancel") {
+      const pending = h.session.prompt("test result pages cancel");
+      await eventually(async () => (await h.log()).some(e => e.event === "awaiting-page-cancel"), "13 pages received", 15_000);
+      await h.session.abort();
+      await pending;
+      await eventually(async () => methodsOf(await h.log()).includes("session/cancel"), "ACP received cancellation");
+      await h.session.prompt("do not reuse the cancelled prompt");
+      assert.match(h.lastAssistant().errorMessage ?? "", /no longer trustworthy/);
+      const log = await h.log();
+      assert.equal(methodsOf(log).filter(m => m === "session/prompt").length, 1);
+      assert.equal(log.some(e => e.event === "reassembled"), false);
+      assert.deepEqual(calls, ["search_many", ...Array(12).fill("read_many")]);
+      assert.equal(executions, 1);
+      assert.equal(h.altCalls.length, 0);
+      return;
+    }
+    await h.session.prompt("test result pages");
+    assert.equal(textOf(h.lastAssistant()), "PAGED_OK", h.lastAssistant().errorMessage);
+    const log = await h.log();
+    const submission = log.find(e => e.event === "reassembled");
+    assert.ok(submission);
+    assert.deepEqual(submission, { event: "reassembled", isError: false, bytes, sha256: createHash("sha256").update(original).digest("hex"), pages: calls.length - 1 });
+    if (mode === "large") assert.ok(calls.length - 1 > 12);
+    assert.equal(methodsOf(log).filter(m => m === "session/prompt").length, 1);
+    assert.equal(executions, 1);
+    assert.equal(calls.at(-1), "worker_result_submit");
+    assert.equal(calls[0], "search_many");
+    assert.ok(calls.length >= 4 && calls.slice(1, -1).every(name => name === "read_many"));
+    assert.deepEqual(h.session.messages.find(m => m.role === "toolResult")?.content, content);
+    await h.session.prompt(mode === "large" ? "reuse expired page" : "another turn");
+    assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
+    if (mode === "large") {
+      assert.equal(textOf(h.lastAssistant()), "EXPIRED_OK");
+      assert.equal(calls.at(-1), "read_many");
+      assert.equal(executions, 1);
+    }
+    assert.equal(methodsOf(await h.log()).filter(m => m === "session/new").length, 1);
+    assert.equal(methodsOf(await h.log()).filter(m => m === "session/prompt").length, 2);
+    assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+}
+
+test("paged native tools preserve escaped bytes, error blocks and existing clipping notices", async t => {
+  for (const source of ["read", "search", "shell", "error", "veto"]) await t.test(source, async () => {
+    const h = await harness({ ...DEFAULT_SCENARIO, useMcpProxy: source === "veto" }, {
+      relay: "active", tools: ["search_many", "read_many", "worker_result_submit", ...(source === "shell" ? ["shell_start", "shell_read"] : [])],
+      configure(api) {
+        if (source === "shell") asyncShellExtension(api);
+        nativeToolsExtension(api);
+        api.registerTool(defineTool({
+          name: "worker_result_submit", label: "Submit", description: "fixture only", exposure: "model-only",
+          parameters: Type.Object({ outcome: Type.Literal("completed") }),
+          async execute() { return { content: [{ type: "text", text: "typed fixture accepted" }], details: {} }; }
+        }));
+        api.on("tool_call", event => {
+          if (source === "veto" && event.toolName === "read_many") return { block: true, reason: "Page read denied by Pi" };
+        });
+        api.on("tool_result", event => {
+          if ((source === "error" || source === "veto") && event.toolName === "search_many") {
+            return { content: [{ type: "text", text: "🗺\t\"\\\n".repeat(9000) }, { type: "text", text: "final error block" }], isError: true };
+          }
+        });
+      }
+    });
+    try {
+      const file = source === "read" ? "\\".repeat(65_000) : "needle" + "🗺".repeat(33_000);
+      await writeFile(path.join(h.root, "fixture.txt"), file);
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("high");
+      await h.session.prompt(`test result pages ${source}`);
+      assert.equal(textOf(h.lastAssistant()), source === "veto" ? "VETO_OK" : "PAGED_OK", h.lastAssistant().errorMessage);
+      const log = await h.log();
+      const results = h.session.messages.filter(m => m.role === "toolResult");
+      const first = results[source === "shell" ? 1 : 0]!;
+      const raw = JSON.stringify(first.content);
+      assert.ok(Buffer.byteLength(raw) > 65_536);
+      if (source === "veto") {
+        assert.equal(results.length, 2);
+        assert.equal(results[1]?.isError, true);
+        assert.equal(log.some(e => e.event === "reassembled"), false);
+        return;
+      }
+      if (source === "read") assert.match(raw, /continue with/);
+      if (source === "search") assert.match(raw, /truncated/);
+      if (source === "shell") assert.match(raw, /stdout tail/);
+      assert.deepEqual(log.find(e => e.event === "reassembled"), { event: "reassembled", isError: source === "error",
+        bytes: Buffer.byteLength(raw), sha256: createHash("sha256").update(raw).digest("hex"), pages: results.length - (source === "shell" ? 2 : 1) });
+      assert.equal(methodsOf(log).filter(m => m === "session/prompt").length, 1);
+    } finally { await h.close(); }
+  });
+});
+
+test("without a pager the inline limit is exact; unsupported results fail closed", async t => {
+  for (const source of ["inline", "no-reader", "image", "metadata", "oversize"]) await t.test(source, async () => {
+    const h = await harness(DEFAULT_SCENARIO, {
+      relay: "active", tools: ["search_many"],
+      configure(api) {
+        api.registerTool(defineTool({ name: "search_many", label: "Search", description: "fixture only", parameters: Type.Object({ searches: Type.Array(Type.Unknown()) }),
+          async execute() {
+            if (source === "image") return { content: [{ type: "image", mimeType: "image/png", data: "AQ==" }], details: {} };
+            if (source === "metadata") return { content: [{ type: "text", text: "data", textSignature: "PRIVATE" }], details: {} };
+            const size = source === "oversize" ? MAX_PAGE_SOURCE_BYTES + 1 : source === "inline" ? 65_536 : 65_537;
+            const overhead = Buffer.byteLength(JSON.stringify([{ type: "text", text: "" }]));
+            return { content: [{ type: "text", text: "X".repeat(size - overhead) }], details: {} };
+          }
+        }));
+      }
+    });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("high");
+      await h.session.prompt(`test result pages ${source}`);
+      if (source === "inline") assert.equal(textOf(h.lastAssistant()), "INLINE_OK", h.lastAssistant().errorMessage);
+      else assert.match(h.lastAssistant().errorMessage ?? "", source === "image" || source === "metadata" ? /bounded text/ : source === "oversize" ? /paging source limit/ : /active native read_many/);
+      const log = await h.log();
+      assert.equal(methodsOf(log).filter(m => m === "session/prompt").length, 1);
+      assert.equal(log.some(e => e.event === "reassembled"), false);
+      assert.equal(h.altCalls.length, 0);
+    } finally { await h.close(); }
+  });
+});
+
+test("unleased worker coalesces only the exact trailing context and trigger after a pending tool", async () => {
+  const h = await harness(DEFAULT_SCENARIO, { relay: true, tools: ["read_many"],
+    configure(api) {
+      api.registerTool(defineTool({
+        name: "read_many", label: "Read", description: "Synthetic read",
+        parameters: Type.Object({ files: Type.Array(Type.Object({ path: Type.String() })) }),
+        async execute() {
+          api.sendMessage({ customType: "worker-run", content: "worker context", display: false }, { triggerTurn: false });
+          api.sendMessage({ customType: "async-shell", content: "job finished", display: true }, { triggerTurn: true, deliverAs: "steer" });
+          return { content: [{ type: "text", text: "PROFILE_FIXTURE_CONTENT" }], details: {} };
+        }
+      }));
+    }
+  });
+  try {
+    await h.session.setModel(h.agy(HYDROGEN.id));
+    h.session.setThinkingLevel("high");
+    await h.session.prompt("test profile read");
+    assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
+    const events = await h.log();
+    assert.equal(methodsOf(events).filter(m => m === "session/new").length, 1);
+    assert.deepEqual(events.filter(e => e.method === "session/prompt").map(e => e.params.prompt), [
+      [{ type: "text", text: "test profile read" }], [{ type: "text", text: "worker context" }, { type: "text", text: "job finished" }]
+    ]);
+    assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+});
+
 test("aborting during a Pi tool cancels the outstanding ACP continuation and prevents reuse", async () => {
   let underway!: () => void;
   const active = new Promise<void>(resolve => { underway = resolve; });
@@ -269,6 +458,9 @@ test("aborting during a Pi tool cancels the outstanding ACP continuation and pre
     await h.session.abort();
     await pending;
     await eventually(async () => methodsOf(await h.log()).includes("session/cancel"), "ACP received cancellation");
+    const pid = (await h.log()).find(entry => entry.event === "spawn")?.pid;
+    assert.ok(pid);
+    await eventually(async () => !pidAlive(pid), "the cancelled tool's ACP process was reaped");
     await h.session.prompt("do not reuse the cancelled prompt");
     assert.equal(h.lastAssistant().stopReason, "error");
     assert.match(h.lastAssistant().errorMessage ?? "", /no longer trustworthy/);
@@ -377,13 +569,42 @@ const pidAlive = (pid: number): boolean => {
   catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
 };
 
+async function agyPid(h: { log(): Promise<LogEntry[]> }): Promise<number> {
+  const pid = (await h.log()).find((entry) => entry.event === "spawn")?.pid;
+  assert.ok(typeof pid === "number" && pid > 0);
+  return pid;
+}
+
+async function assertPoisonedAndReaped(h: Awaited<ReturnType<typeof harness>>, name: string, stop: "cancelled" | "end_turn") {
+  const settledAt = Date.now();
+  const pid = await agyPid(h);
+  await eventually(async () => !pidAlive(pid), `${name}: the poisoned process was reaped`);
+  const log = await h.log();
+  const sessionId = log.find(entry => entry.method === "session/prompt")?.params.sessionId;
+  assert.ok(sessionId, name);
+  const events = log.filter(entry => entry.event === "cancel-ready" || entry.event === "prompt-stop" || entry.method === "session/cancel");
+  assert.ok(events.every(entry => entry.params.sessionId === sessionId), `${name}: same ACP session`);
+  if (stop === "cancelled") {
+    assert.deepEqual(events.map(entry => entry.method ?? entry.event), ["cancel-ready", "session/cancel", "prompt-stop"], name);
+  } else {
+    // The prompt was already terminal. The peer may exit before reading a later cancel.
+    assert.deepEqual(events.filter(entry => !entry.method).map(entry => entry.event), ["prompt-stop"], name);
+  }
+  const terminal = events.find(entry => entry.event === "prompt-stop")?.params;
+  assert.equal(terminal?.stopReason, stop, name);
+  // A refusal alone cannot distinguish a drained stop from a lost response:
+  // the 2 s grace also returns the original refusal. Exclude cold startup.
+  assert.ok(settledAt - terminal.receivedAt < 2_000, `${name}: prompt settled before cancellation grace expiry`);
+  await h.session.prompt("again");
+  assert.match(h.lastAssistant().errorMessage ?? "", /no longer trustworthy/, `${name}: the disturbed session is not reused`);
+  const attempts = await h.log();
+  assert.equal(attempts.filter(entry => entry.event === "spawn").length, 1, name);
+  assert.equal(attempts.filter(entry => entry.method === "session/prompt").length, 1, name);
+  assert.equal(h.altCalls.length, 0, name);
+}
+
 test("an abort or refusal ends within the cancellation grace even when agy is silent or ignores cancel, and the session is reaped", { timeout: 60_000 }, async () => {
   const GRACE = 300;
-  const agyPid = async (h: { log(): Promise<LogEntry[]> }): Promise<number> => {
-    const pid = (await h.log()).find((entry) => entry.event === "spawn")?.pid;
-    assert.ok(typeof pid === "number");
-    return pid;
-  };
   const ready = async (h: Awaited<ReturnType<typeof harness>>): Promise<void> => {
     await h.session.setModel(h.agy("gemini-4-hydrogen"));
     h.session.setThinkingLevel("high");
@@ -410,21 +631,18 @@ test("an abort or refusal ends within the cancellation grace even when agy is si
     assert.equal(silent.altCalls.length, 0);
   } finally { await silent.close(); }
 
-  // 2. Cooperative agy: it stops on session/cancel well inside the grace; it is not reaped, but the session is not reused.
+  // 2. A cooperative prompt stops well inside the grace. Dispatch still poisoned the session, so its process must exit.
   const cooperative = await harness({ ...DEFAULT_SCENARIO, promptMode: "silent-honor-cancel" }, { cancelGraceMs: 10_000 });
   try {
     await ready(cooperative);
-    const turn = cooperative.session.prompt("wait for cancel").catch(() => undefined);
-    await eventually(async () => methodsOf(await cooperative.log()).includes("session/prompt"), "the prompt reached agy");
+    const turn = cooperative.session.prompt("wait for cancel");
+    await eventually(async () => (await cooperative.log()).some(entry => entry.event === "cancel-ready"), "the prompt is awaiting cancellation");
     const abortedAt = Date.now();
     await cooperative.session.abort();
     await turn;
     assert.ok(Date.now() - abortedAt < 2_000, "a cooperative cancel does not wait for the 10 s grace");
     assert.equal(cooperative.lastAssistant().stopReason, "aborted");
-    assert.equal(pidAlive(await agyPid(cooperative)), true, "a cooperative agy is not killed");
-    await cooperative.session.prompt("again");
-    assert.match(cooperative.lastAssistant().errorMessage ?? "", /no longer trustworthy/);
-    assert.equal(cooperative.altCalls.length, 0);
+    await assertPoisonedAndReaped(cooperative, "cooperative cancel", "cancelled");
   } finally { await cooperative.close(); }
 
   // 3. Silent startup: an abort before agy is ready ends the turn at once; startup's own timeout reaps the process.
@@ -506,25 +724,160 @@ test("an abort or refusal ends within the cancellation grace even when agy is si
   } finally { await rm(directRoot, { recursive: true, force: true }); }
 });
 
+test("consecutive same-session config notices stay paired with their SDK validation before each setter reply", async () => {
+  // Foreign frames between these would hide one-message read-ahead (HWM 1).
+  const h = await harness({ ...DEFAULT_SCENARIO, configBeforeSet: "burst" });
+  try {
+    await h.session.setModel(h.agy(HYDROGEN.id));
+    h.session.setThinkingLevel("low");
+    await h.session.prompt("burst");
+    const reply = h.lastAssistant();
+    assert.equal(reply.stopReason, "stop", reply.errorMessage);
+    assert.equal(textOf(reply), `agy[${HYDROGEN.id}|thought-low] echo: burst`);
+    const methods = methodsOf(await h.log());
+    assert.equal(methods.filter(method => method === "session/set_config_option").length, 2);
+    assert.equal(methods.filter(method => method === "session/prompt").length, 1);
+  } finally { await h.close(); }
+});
+
+test("the same reordered offers are strict while idle but allowed with an exact in-prompt selection", async () => {
+  const model = { current: HYDROGEN.id, options: [HYDROGEN.id] };
+  const thought = { current: "thought-high", options: ["thought-low", "thought-high"] };
+  const options = [model, { ...thought, current: "thought-low" }].map((selector, i) => ({ id: i ? "agy-thinking" : "agy-model", type: "select",
+    name: i ? "Thinking" : "Model", category: i ? "thought_level" : "model", currentValue: selector.current,
+    options: [...selector.options].reverse().map(value => ({ name: value, value })) }));
+  for (const idle of [true, false]) {
+    const h = await harness({ model, thought, ...(idle ? { configBeforeSet: "reorder" } : { promptConfig: options }) });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt("processing phase");
+      const reply = h.lastAssistant();
+      assert.equal(reply.stopReason, idle ? "error" : "stop", reply.errorMessage);
+      assert.equal(methodsOf(await h.log()).includes("session/prompt"), !idle);
+    } finally { await h.close(); }
+  }
+});
+
+test("only a verified setter reply can supersede a consistent earlier configuration snapshot", async () => {
+  for (const configBeforeSet of [true, "target", "missing", "change-id", "duplicate", "dropped", "withdraw", "drift", "error", "unconfirmed"] as const) {
+    const h = await harness({ ...DEFAULT_SCENARIO, model: { current: HYDROGEN.id, options: [HYDROGEN.id] },
+      thought: { current: "high", options: ["high", "thought-low", "other"], confirm: configBeforeSet !== "unconfirmed" },
+      configBeforeSet: configBeforeSet === "unconfirmed" ? true : configBeforeSet });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt("ordered update");
+      const log = await h.log();
+      const reply = h.lastAssistant();
+      const accepted = configBeforeSet === true || configBeforeSet === "target";
+      assert.equal(methodsOf(log).filter(method => method === "session/set_config_option").length, 1);
+      assert.equal(methodsOf(log).filter(method => method === "session/prompt").length, accepted ? 1 : 0, String(configBeforeSet));
+      assert.equal(reply.stopReason, accepted ? "stop" : "error", reply.errorMessage);
+      if (accepted) assert.equal(textOf(reply), `agy[${HYDROGEN.id}|thought-low] echo: ordered update`);
+      else if (configBeforeSet === "unconfirmed") assert.match(reply.errorMessage ?? "", /did not confirm/);
+      else if (configBeforeSet !== "error") assert.match(reply.errorMessage ?? "", /unexpected agy selector update/);
+      assert.equal(h.altCalls.length, 0);
+    } finally { await h.close(); }
+  }
+});
+
+test("unchanged config echo: SDK notification validation can drop selectors accepted in raw setter responses", async () => {
+  for (const omitOptionNames of [false, true]) {
+    const h = await harness({ ...DEFAULT_SCENARIO, omitOptionNames, promptConfig: "echo",
+      promptMode: omitOptionNames ? "silent-honor-cancel" : "normal" });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt("echo unchanged config");
+      const log = await h.log();
+      assert.equal(methodsOf(log).filter(method => method === "session/set_config_option").length, 2);
+      const dispatched = log.find(entry => entry.event === "prompt-config");
+      assert.equal(dispatched?.model, HYDROGEN.id);
+      assert.equal(dispatched?.thought, "thought-low");
+      assert.equal(h.altCalls.length, 0);
+      const reply = h.lastAssistant();
+      if (omitOptionNames) {
+        assert.equal(reply.stopReason, "error");
+        assert.match(reply.errorMessage ?? "", /model=missing; thought_level=missing; channel=new; config-seen-during-confirm=no/);
+        await assertPoisonedAndReaped(h, "echo without option names", "cancelled");
+      } else assert.equal(reply.stopReason, "stop", reply.errorMessage);
+    } finally { await h.close(); }
+  }
+});
+
+test("config refusals distinguish missing, ambiguous, unconfirmed and withdrawn selectors without native strings", async () => {
+  const untrusted = "untrusted-".repeat(100);
+  const model = { id: "agy-model", category: "model", name: untrusted, type: "select", currentValue: HYDROGEN.id,
+    options: [HYDROGEN.id, untrusted].map(value => ({ name: value, value })) };
+  const thought = { id: "agy-thinking", category: "thought_level", name: untrusted, type: "select", currentValue: "thought-low",
+    options: [{ name: untrusted, value: "thought-low" }] };
+  for (const [promptConfig, status] of [
+    [[model], "model=match; thought_level=missing"],
+    [[], "model=missing; thought_level=missing"],
+    [[model, { ...thought, category: undefined }], "model=match; thought_level=prior-id-uncategorized"],
+    [[model, thought, { ...thought, id: untrusted }], "model=match; thought_level=multiple"],
+    [[{ ...model, currentValue: untrusted }, thought], "model=current-mismatch; thought_level=match"],
+    [[{ ...model, options: model.options.slice(1) }, thought], "model=not-offered; thought_level=match"],
+    [[{ ...model, options: model.options.slice(1), currentValue: untrusted }], "model=current-mismatch+not-offered; thought_level=missing"]
+  ] as const) {
+    const h = await harness({ ...DEFAULT_SCENARIO, promptConfig, promptMode: "silent-honor-cancel" });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt(untrusted);
+      assert.equal(h.lastAssistant().errorMessage,
+        `agy primary refused: agy changed the confirmed model or thought level during the turn. ${status}; channel=new; config-seen-during-confirm=no.`);
+      await assertPoisonedAndReaped(h, status, "cancelled");
+    } finally { await h.close(); }
+  }
+  // Even with an intact, matching pair, do not let a malformed extra selector
+  // disappear through SDK validation or accept two options sharing one ID.
+  for (const extra of [{ ...thought, name: null }, { ...thought, category: "mode" }]) {
+    const h = await harness({ ...DEFAULT_SCENARIO, promptConfig: [model, thought, extra], promptMode: "silent-honor-cancel" });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt("ambiguous update");
+      assert.match(h.lastAssistant().errorMessage ?? "", /invalid agy configuration notification/);
+      await assertPoisonedAndReaped(h, "ambiguous config", "cancelled");
+    } finally { await h.close(); }
+  }
+  const plain = await harness({ ...DEFAULT_SCENARIO, thought: null, promptMode: "silent-honor-cancel",
+    promptConfig: [thought, { ...model, currentValue: PLAIN.id, options: [{ name: untrusted, value: PLAIN.id }] }] });
+  try {
+    await plain.session.setModel(plain.agy(PLAIN.id));
+    await plain.session.prompt("no thought selector expected");
+    assert.match(plain.lastAssistant().errorMessage ?? "", /model=match; thought_level=unexpected/);
+    await assertPoisonedAndReaped(plain, "unexpected thought selector", "cancelled");
+  } finally { await plain.close(); }
+  const h = await harness({ ...DEFAULT_SCENARIO, promptConfig: [thought, model] });
+  try {
+    await h.session.setModel(h.agy(HYDROGEN.id));
+    h.session.setThinkingLevel("low");
+    await h.session.prompt("full matching update");
+    assert.equal(h.lastAssistant().stopReason, "stop");
+    assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+});
+
 test("mid-turn drift, agy-native tool calls and declared Pi tools are refused, and a disturbed agy session is not reused", async () => {
   for (const [name, scenario, error] of [
-    ["mid-turn thought drift", { ...DEFAULT_SCENARIO, driftDuringPrompt: true }, /changed the confirmed model or thought level during the turn/],
-    ["mid-turn withdrawal of the offered thought level", { ...DEFAULT_SCENARIO, driftDuringPrompt: "withdraw-thought-offer" }, /changed the confirmed model or thought level during the turn/],
+    ["mid-turn thought drift", { ...DEFAULT_SCENARIO, driftDuringPrompt: true }, /model=match; thought_level=current-mismatch; channel=new; config-seen-during-confirm=no/],
+    ["mid-turn withdrawal of the offered thought level", { ...DEFAULT_SCENARIO, driftDuringPrompt: "withdraw-thought-offer" }, /model=match; thought_level=not-offered; channel=new; config-seen-during-confirm=no/],
     ["agy-native tool call", { ...DEFAULT_SCENARIO, nativeToolCall: true }, /agy reported a tool call/]
   ] as const) {
-    const h = await harness(scenario);
-    try {
-      await h.session.setModel(h.agy("gemini-4-hydrogen"));
-      h.session.setThinkingLevel("high");
-      await h.session.prompt("first");
-      assert.match(h.lastAssistant().errorMessage ?? "", error, name);
-      await h.session.prompt("second");
-      assert.match(h.lastAssistant().errorMessage ?? "", /no longer trustworthy/, `${name}: the disturbed agy session is not reused`);
-      const log = await h.log();
-      assert.equal(log.filter((entry) => entry.method === "session/prompt").length, 1, name);
-      await eventually(async () => methodsOf(await h.log()).includes("session/cancel"), `${name}: the refused turn was cancelled in agy`);
-      assert.equal(h.altCalls.length, 0, name);
-    } finally { await h.close(); }
+    for (const promptMode of ["silent-honor-cancel", "normal"] as const) {
+      const label = `${name} (${promptMode})`;
+      const h = await harness({ ...scenario, promptMode });
+      try {
+        await h.session.setModel(h.agy("gemini-4-hydrogen"));
+        h.session.setThinkingLevel("high");
+        await h.session.prompt("first");
+        assert.match(h.lastAssistant().errorMessage ?? "", error, label);
+        await assertPoisonedAndReaped(h, label, promptMode === "silent-honor-cancel" ? "cancelled" : "end_turn");
+      } finally { await h.close(); }
+    }
   }
   const withTools = await harness(DEFAULT_SCENARIO, { tools: ["read"] });
   try {
@@ -549,7 +902,10 @@ test("Pi-side summaries stay local; mid-chat model switching transfers history o
     assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
     const compaction = await h.session.compact().then(() => "resolved", (error: unknown) => error instanceof Error ? error.message : String(error));
     t.diagnostic(`compaction outcome: ${compaction}`);
-    assert.equal(compaction, "Compaction cancelled", "the extension's session_before_compact hook cancelled it");
+    const usage = h.session.getContextUsage();
+    // Unpatched npm Pi reaches the legacy veto; the fork explains native ownership first.
+    assert.equal(compaction, usage && "providerManaged" in usage
+      ? "agy manages its own context. Pi compaction is unavailable." : "Compaction cancelled");
     assert.equal(h.altCalls.length, 1, "compaction did not reach the alternate provider");
     assert.equal((await h.log()).filter((entry) => entry.method === "session/prompt").length, 2, "and sent no summary prompt to agy");
 
@@ -722,6 +1078,103 @@ const NEON_SCENARIO = {
   thought: { current: "high", options: ["high"] }
 };
 
+test("one Neon prompt delivers 24 Pi results and a typed review handoff without replay", { timeout: 30_000 }, () => reviewFixtures(24));
+test("one Neon prompt delivers 600 Pi results and a typed review handoff past the old bridge quota", { timeout: 60_000 }, () => reviewFixtures(600));
+
+async function reviewFixtures(count: 24 | 600) {
+  const calls: string[] = [];
+  const reads: number[] = [];
+  const results: unknown[] = [];
+  const h = await harness({ ...NEON_SCENARIO, reviewCount: count, useMcpProxy: count === 600 }, {
+    combinations: [NEON], relay: true, tools: ["read_fixture", "worker_result_submit"],
+    configure(api) {
+      api.on("tool_call", event => { calls.push(event.toolName); });
+      api.registerTool(defineTool({
+        name: "read_fixture", label: "Read fixture", description: "Read a synthetic review input",
+        parameters: Type.Object({ index: Type.Integer() }),
+        async execute(_id, { index }) {
+          reads.push(index);
+          return { content: [{ type: "text", text: `fixture ${index}` }], details: {} };
+        }
+      }));
+      api.registerTool(defineTool({
+        name: "worker_result_submit", label: "Submit", description: "Fake review handoff", exposure: "model-only",
+        parameters: WorkerReviewResultSubmitParams,
+        async execute(_id, input) {
+          results.push({ ...validateWorkerResultInput("review", input), artifacts: input.artifacts });
+          return { content: [{ type: "text", text: "accepted" }], details: {} };
+        }
+      }));
+    }
+  });
+  try {
+    await h.session.setModel(h.agy(NEON.id));
+    h.session.setThinkingLevel("high");
+    await h.session.prompt("review many fixtures");
+    assert.equal(textOf(h.lastAssistant()), "review submitted", h.lastAssistant().errorMessage);
+    assert.deepEqual(reads, Array.from({ length: count }, (_, i) => i));
+    assert.deepEqual(calls, [...Array(count).fill("read_fixture"), "worker_result_submit"]);
+    assert.deepEqual(results, [{ outcome: "approve", summary: `Reviewed ${count} fixtures`, artifacts: ["review.md"] }]);
+    assert.equal(methodsOf(await h.log()).filter(m => m === "session/prompt").length, 1);
+    assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+}
+
+test("a Neon prompt can resume a Pi tool after four minutes without a primary-turn timeout", { timeout: 30_000 }, async t => {
+  // Node's mocked timers do not control AbortSignal.timeout. Advance its deadlines
+  // after the handshake, leaving socket I/O and the test watchdog on real time.
+  const deadlines: Array<{ delay: number; controller: AbortController }> = [];
+  const clock = t.mock.method(AbortSignal, "timeout", (delay: number) => {
+    const controller = new AbortController();
+    deadlines.push({ delay, controller });
+    return controller.signal;
+  });
+  const marker = AbortSignal.timeout(240_000);
+  const h = await harness(NEON_SCENARIO, { combinations: [NEON], relay: true, tools: ["read_many"],
+    configure(api) {
+      api.registerTool(defineTool({
+        name: "read_many", label: "Read", description: "Synthetic slow read",
+        parameters: Type.Object({ files: Type.Array(Type.Object({ path: Type.String() })) }),
+        async execute() {
+          for (const { delay, controller } of deadlines) if (delay <= 241_000) controller.abort();
+          return { content: [{ type: "text", text: "PROFILE_FIXTURE_CONTENT" }], details: {} };
+        }
+      }));
+    }
+  });
+  try {
+    await h.session.setModel(h.agy(NEON.id));
+    h.session.setThinkingLevel("high");
+    await h.session.prompt("test profile read");
+    assert.ok(marker.aborted, "the simulated clock passed the former deadline");
+    assert.equal(textOf(h.lastAssistant()), "PROFILE_TOOL_ROUNDTRIP_OK", h.lastAssistant().errorMessage);
+    assert.ok(!methodsOf(await h.log()).includes("session/cancel"));
+    assert.equal(h.altCalls.length, 0);
+  } finally { clock.mock.restore(); await h.close(); }
+});
+
+test("a mismatched Pi tool continuation still aborts the outstanding ACP prompt", { timeout: 30_000 }, async () => {
+  const h = await harness(NEON_SCENARIO, { combinations: [NEON], relay: true, tools: ["read_many"],
+    configure(api) {
+      api.registerTool(defineTool({
+        name: "read_many", label: "Read", description: "Synthetic read",
+        parameters: Type.Object({ files: Type.Array(Type.Object({ path: Type.String() })) }),
+        async execute() { return { content: [{ type: "text", text: "PROFILE_FIXTURE_CONTENT" }], details: {} }; }
+      }));
+      api.on("context", event => ({ messages: event.messages.map(message => message.role === "toolResult" ? { ...message, toolCallId: "wrong-id" } : message) }));
+    }
+  });
+  try {
+    await h.session.setModel(h.agy(NEON.id));
+    h.session.setThinkingLevel("high");
+    await h.session.prompt("test profile read");
+    assert.match(h.lastAssistant().errorMessage ?? "", /does not match the outstanding agy continuation/);
+    await eventually(async () => methodsOf(await h.log()).includes("session/cancel"), "mismatched continuation sent cancellation");
+    assert.equal(methodsOf(await h.log()).filter(m => m === "session/prompt").length, 1);
+    assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+});
+
 test("only the exact Neon catalog ID gets the nominal 1M window", () => {
   assert.equal(NEON.contextWindow, 1_000_000);
   assert.match(NEON.name, /nominal/);
@@ -756,11 +1209,11 @@ test("Neon continues across the former idle and pending-tool compaction threshol
       await h.session.prompt("a".repeat(withTool ? 70_000 : 110_000));
       assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
       if (withTool) {
-        assert.ok(h.session.getContextUsage()!.tokens! < 49_152);
+        assert.ok(h.session.messages.reduce((total, message) => total + estimateTokens(message), 0) < 49_152);
         await h.session.prompt("test profile read");
         assert.equal(textOf(h.lastAssistant()), "PROFILE_TOOL_ROUNDTRIP_OK", h.lastAssistant().errorMessage);
       }
-      assert.ok(h.session.getContextUsage()!.tokens! > 49_152);
+      assert.ok(h.session.messages.reduce((total, message) => total + estimateTokens(message), 0) > 49_152);
       await h.session.prompt("continue");
       assert.equal(h.lastAssistant().stopReason, "stop", h.lastAssistant().errorMessage);
       assert.deepEqual(compactions, []);
@@ -825,7 +1278,7 @@ test("ACP usage_update raises Hydrogen's live window before the next barrier, ne
     assert.equal(h.session.model?.contextWindow, 1_048_576);
     assert.equal(h.session.thinkingLevel, "high");
     await h.session.prompt("a".repeat(110_000));
-    assert.ok(h.session.getContextUsage()!.tokens! > 49_152);
+    assert.ok(h.session.messages.reduce((total, message) => total + estimateTokens(message), 0) > 49_152);
     await h.session.prompt("continue");
     assert.equal(textOf(h.lastAssistant()), `agy[${id}|high] echo: continue`);
     assert.deepEqual(compactions, []);
@@ -836,6 +1289,30 @@ test("ACP usage_update raises Hydrogen's live window before the next barrier, ne
     assert.deepEqual(observations, [[id, 1_048_576]]);
     assert.equal(methodsOf(await h.log()).filter(m => m === "session/new").length, 1);
     assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+});
+
+test("agy native context reports only the active session and model's latest snapshot, not cumulative usage", async () => {
+  const reports: number[] = [];
+  const h = await harness({ ...NEON_SCENARIO, usage: [{ size: 1_048_576, used: 0 }],
+    laterUsage: [{ size: 1_048_576, used: 9000 }, { size: 1_048_576, used: 42 }] }, {
+    combinations: [NEON], onContextWindow(_id, size) { reports.push(size); }
+  });
+  try {
+    await h.session.setModel(h.agy(NEON.id));
+    h.session.setThinkingLevel("high");
+    const config = h.modelRuntime.getRegisteredProviderConfig("agy") as { providerManagedContext(session: string, id: string): unknown };
+    const snapshot = () => config.providerManagedContext(h.session.sessionId, NEON.id);
+    assert.equal(snapshot(), undefined);
+    await h.session.prompt("first");
+    assert.deepEqual(snapshot(), { used: 0, size: 1_048_576 });
+    assert.equal(config.providerManagedContext("unrelated", NEON.id), undefined);
+    assert.equal(config.providerManagedContext(h.session.sessionId, "gemini-4-hydrogen"), undefined);
+    await h.session.prompt("second");
+    assert.deepEqual(snapshot(), { used: 42, size: 1_048_576 });
+    assert.deepEqual(reports, [1_048_576]);
+    assert.deepEqual(h.lastAssistant().usage, ZERO_USAGE);
+    assert.equal(h.session.getSessionStats().tokens.total, 0);
   } finally { await h.close(); }
 });
 
@@ -854,7 +1331,7 @@ test("scoped Ctrl+P restores the observed agy window before the next request", a
     await h.session.prompt("measure");
     assert.equal(h.session.model?.contextWindow, 1_048_576);
     await h.session.prompt("a".repeat(110_000));
-    assert.ok(h.session.getContextUsage()!.tokens! > 49_152);
+    assert.ok(h.session.messages.reduce((total, message) => total + estimateTokens(message), 0) > 49_152);
     assert.equal((await h.session.cycleModel())?.model.id, NEON.id);
     assert.equal((await h.session.cycleModel())?.model.id, id);
     assert.equal(stale.contextWindow, 65_536, "do not mutate scoped snapshots");
@@ -996,9 +1473,37 @@ test("ACP catalog discovery uses per-model levels without inference and caches o
     assert.equal(readCatalog(cache, "first"), undefined);
     await writeFile(cache, JSON.stringify({ ...saved, models: [{ id: "gemini-4-neon", levels: ["invented"] }] }));
     assert.equal(readCatalog(cache, "first"), undefined);
+    const announced = { ...scenario, announce: { phase: "model" } };
+    launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify(announced);
+    const refreshed = await discoverAgyCatalog(launch);
+    assert.deepEqual(refreshed, models, "a model can change the thought menu and default before acknowledging the setter");
+    const selected = await harness(announced, { combinations: refreshed });
+    try {
+      await selected.session.setModel(selected.agy(ids[1]!));
+      selected.session.setThinkingLevel("high");
+      await selected.session.prompt("verified neon");
+      assert.equal(textOf(selected.lastAssistant()), `agy[${ids[1]}|high] echo: verified neon`);
+    } finally { await selected.close(); }
+    const transitions = [
+      { plainModels: [ids[1]] }, { plainModels: [ids[0]] }, { plainModels: [], thoughtIds: { [ids[1]!]: "neon-thought" } },
+      { plainModels: [], announce: { phase: "model", fault: "extensions" } },
+      { plainModels: [], announce: { phase: "model", fault: "item-extension" } }
+    ];
+    for (const variant of transitions) {
+      launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify({ ...announced, ...variant });
+      assert.deepEqual(await discoverAgyCatalog(launch), ids.map((id, i) =>
+        geminiCombination(id, variant.plainModels.some(plain => plain === id) ? [] : levels[i]!)));
+    }
+    const faults = ["missing", "invalid", "dropped", "duplicate", "withdraw-model", "other-model", "contradict", "conflict", "rejected", "absent",
+      "two-step", "veto-then-valid", "option-name", "item-name", "group-name", "group-loss", "group-change", "group-flat", "group-toggle",
+      "extra-choice", "reply-id", "reply-order", "reply-category", "reply-values"];
+    for (const fault of faults) {
+      launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify({ ...scenario, announce: { phase: "model", fault } });
+      await assert.rejects(discoverAgyCatalog(launch), /unexpected agy selector update|configuration not acknowledged/, fault);
+    }
     launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify({ ...scenario, model: { ...scenario.model, confirm: false } });
     await assert.rejects(discoverAgyCatalog(launch), /unconfirmed discovery/);
-    assert.equal(cleaned, 2);
+    assert.equal(cleaned, 3 + transitions.length + faults.length);
     assert.doesNotMatch(await readFile(log, "utf8"), /session\/prompt|prompt-config/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

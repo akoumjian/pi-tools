@@ -1,11 +1,16 @@
 export const AGY_PRIMARY_PROVIDER = "agy";
 export const AGY_PRIMARY_API = "agy-acp-primary";
+export const AGY_CONTEXT_NOTICE = "agy manages its own context. Pi compaction is unavailable.";
 
 export function isAgyPrimaryModel(model: { provider: string; api: string } | undefined): boolean {
   return model?.provider === AGY_PRIMARY_PROVIDER && model.api === AGY_PRIMARY_API;
 }
 export const AGY_PRIMARY_LEVELS = { minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh" } as const;
 export const MANAGED_AGY_PRIMARY_ROUTE_ENV = "PI_WORKER_AGY_PRIMARY_ROUTE";
+export const WORKER_AGY_SESSION_ENV = "PI_WORKER_AGY_SESSION";
+/** Private launch manifest only. Identity binds the account, seal, route, role and logical worker. */
+export type WorkerAgyBinding = { identity: string; initial: boolean };
+export type WorkerAgySession = WorkerAgyBinding & { sessionId: string; sessionFile: string; workerId: string; runId: string; role: string; route: string };
 
 /** ACP ids are data, never model aliases, command-line options or paths. */
 export function isGeminiId(id: unknown): id is string {

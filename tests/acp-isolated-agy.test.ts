@@ -161,14 +161,20 @@ async function waitFor(predicate: () => boolean, timeoutMs: number): Promise<voi
   }
 }
 
-test("isolated launch artifacts are generated from the exposed catalog and removed", { skip: process.platform !== "linux" }, async (t) => {
-  const scratch = await mkdtemp(path.join(os.tmpdir(), "pi-agy-geometry-test-"));
-  const previousTmp = process.env.TMPDIR;
+// Other test files launch agy concurrently. Keep launchRoots() strict, but only
+// snapshot this file's scratch space. Keep the Unix socket path short.
+const previousTmp = process.env.TMPDIR;
+let scratch: string | undefined;
+test.before(async () => {
+  scratch = await mkdtemp(path.join(os.tmpdir(), "ia-"));
   process.env.TMPDIR = scratch;
-  t.after(async () => {
-    if (previousTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previousTmp;
-    await rm(scratch, { recursive: true, force: true });
-  });
+});
+test.after(async () => {
+  if (previousTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previousTmp;
+  if (scratch) await rm(scratch, { recursive: true, force: true });
+});
+
+test("isolated launch artifacts are generated from the exposed catalog and removed", { skip: process.platform !== "linux" }, async () => {
   const fx = await fixture();
   // This checks the launch plan and never executes the launcher. The live tests still require real Bubblewrap.
   const planOnlyBwrap = fx.agy;
@@ -333,14 +339,7 @@ test("bridge discovery gate requires authenticated initialize plus the exact cat
   assert.deepEqual(executed, []);
 });
 
-test("legacy default launch is unchanged and never prepares an isolated root", async (t) => {
-  const scratch = await mkdtemp(path.join(os.tmpdir(), "pi-agy-legacy-test-"));
-  const previousTmp = process.env.TMPDIR;
-  process.env.TMPDIR = scratch;
-  t.after(async () => {
-    if (previousTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previousTmp;
-    await rm(scratch, { recursive: true, force: true });
-  });
+test("legacy default launch is unchanged and never prepares an isolated root", async () => {
   const executed: string[] = [];
   const before = await launchRoots();
   const result = await runAcpDelegate(

@@ -7,7 +7,7 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { createAcpDelegateTool, type AcpAgentProcessConfig } from "./index.js";
 import { registerLocalAgyPrimary } from "./primary-local.js";
 import { geminiCombination, isAgyPrimaryModel } from "./primary-model.js";
-import { MANAGED_AGY_PRIMARY_ROUTE_ENV, assertManagedAgyPrimaryRoute } from "../_shared/agy-primary-route.js";
+import { MANAGED_AGY_PRIMARY_ROUTE_ENV, WORKER_AGY_SESSION_ENV, assertManagedAgyPrimaryRoute, type WorkerAgySession } from "../_shared/agy-primary-route.js";
 import {
   MANAGED_PERSONAL_AGY_ADAPTER_PATH,
   MANAGED_PERSONAL_AGY_CAPABILITY_FILES,
@@ -142,6 +142,7 @@ export function resolveManagedPersonalAgyActivation(options: {
       if (current.isSymbolicLink() || current.dev !== agy.dev || current.ino !== agy.ino || current.size !== agy.size || current.mtimeMs !== agy.mtimeMs || current.mode !== agy.mode || current.uid !== agy.uid) {
         throw new Error("Pinned agy executable changed after activation; refusing to launch.");
       }
+      if (selection.mode === MANAGED_PERSONAL_AGY_LIVE_MODE) verifyGenerationMarker(path.join(layout.guestRoot, ".generation"), `${selection.runId}\n${selection.provisionGeneration}\n`, layout.requireRootOwned);
       return structuredClone(config);
     }
   };
@@ -191,6 +192,8 @@ export function registerManagedAgyPrimary(api: ExtensionAPI, route: string, acti
   if (!activation) throw new Error("agy primary requires its attested and provisioned managed login selection.");
   const enrolled = "liveTrial" in activation.selection && isEnrolledAgyIntent(activation.selection.liveTrial);
   const [id, level] = route.slice("agy/".length).split(":");
+  const { selection } = activation;
+  const enrollment = enrolled ? workerEnrollment(selection, route) : undefined;
   if (!enrolled && (id !== MANAGED_PERSONAL_AGY_MODEL || !["low", "medium", "high", "xhigh"].includes(level!))) throw new Error("Trial requires exact Hydrogen.");
   if (enrolled) {
     // The normal role extension owns its tool catalog and approval policy.
@@ -215,9 +218,25 @@ export function registerManagedAgyPrimary(api: ExtensionAPI, route: string, acti
     if (!isolated?.dedicatedKeyringDir || !isolated.dedicatedCliStateDir) throw new Error("Provisioned primary agy input is missing.");
     return { agy: processConfig.command, bwrap: isolated.bwrapPath, node: "/usr/local/bin/node", symlinks: isolated.symlinks ?? {},
       ...(activation.selection.mode === MANAGED_PERSONAL_AGY_LIVE_MODE ? {
+        hostEnrollment: enrollment,
         login: { keyring: isolated.dedicatedKeyringDir, cliSeed: isolated.dedicatedCliStateDir }
       } : {}) };
   }, [geminiCombination(id!, level === "off" ? [] : [level!])]);
+}
+
+/** Bound by the supervisor's launch manifest, never by user/model-supplied paths. */
+export function workerEnrollment(selection: ManagedPersonalAgyGuestSelection, route: string, env = process.env) {
+  const invalid = () => new Error("Invalid or missing worker agy session binding; no prompt sent.");
+  let worker: WorkerAgySession;
+  try { worker = JSON.parse(env[WORKER_AGY_SESSION_ENV] ?? ""); } catch { throw invalid(); }
+  const agentDir = env.PI_WORKER_STATE_ROOT;
+  if (!worker || Object.keys(worker).sort().join() !== "identity,initial,role,route,runId,sessionFile,sessionId,workerId" ||
+      !("liveTrial" in selection) || !isEnrolledAgyIntent(selection.liveTrial) ||
+      worker.role !== selection.liveTrial.role || worker.workerId !== selection.workerId || worker.runId !== selection.runId ||
+      worker.route !== route || typeof worker.initial !== "boolean" || typeof worker.identity !== "string" ||
+      !/^[a-f0-9]{64}$/.test(worker.identity) || !agentDir || !path.isAbsolute(agentDir) ||
+      env.PI_WORKER_WORKSPACE_ROOT !== path.join(agentDir, "workspace")) throw invalid();
+  return { agentDir, identity: worker.identity, worker, account: "pi-login", seal: MANAGED_PERSONAL_AGY_GUEST_ROOT };
 }
 
 export default function managedPersonalAgyExtension(api: ExtensionAPI): void {
