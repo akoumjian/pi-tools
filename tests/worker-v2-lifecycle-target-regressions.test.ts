@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { heldNativeQueue } from "./fixtures/held-native-queue.js";
 import { registerWorkerExtension } from "../extensions/worker/index.js";
 import { bindWorkerAgySession, workerAgyLogin } from "../extensions/worker/agy-primary-settings.js";
 import { personalAgyRelease, writeFakeSealedSource } from "./fixtures/agy-personal-fixture.js";
@@ -26,7 +27,7 @@ const model = (provider: string, id: string) => ({ id, name: id, provider, api: 
 type Launch = { record: any; runtime: any; resolve(job: JobMeta): void; handle: ManagedAsyncJobHandle; job(status: JobMeta["status"], exitCode?: number): JobMeta };
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-async function fixture(options: { tui?: boolean; staleWarningContext?: boolean; sendMessageThrows?: boolean; launchThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferRemove?: boolean; sandboxThrows?: boolean; deferSandbox?: boolean; deferBeadsRoute?: boolean; virtualBeadsRouteDurationMs?: number; beadsRouteFailure?: "invalid" | "error" | "timeout"; staleOnReload?: boolean; launchReadsContext?: boolean; revokeClaimDuringLaunchOnce?: boolean; sandboxOutage?: boolean; ownerWaitTimeoutMs?: number; ownerProbeIntervalMs?: number; readProcessStartToken?: (pid: number) => string | undefined; probeHostIdentity?: () => "alive" | "dead" | "unknown"; beforeCreateRunBatch?: () => void | Promise<void>; signalHostIdentity?: (_identity: any, signal: NodeJS.Signals) => boolean; models?: Model<Api>[]; authenticatedProviders?: string[]; agyRelease?: boolean } = {}) {
+async function fixture(options: { deliver?: ExtensionAPI["sendMessage"]; tui?: boolean; staleWarningContext?: boolean; sendMessageThrows?: boolean; launchThrows?: boolean; removeThrowsOnce?: boolean; removeAlwaysThrows?: boolean; deferRemove?: boolean; sandboxThrows?: boolean; deferSandbox?: boolean; deferBeadsRoute?: boolean; virtualBeadsRouteDurationMs?: number; beadsRouteFailure?: "invalid" | "error" | "timeout"; staleOnReload?: boolean; launchReadsContext?: boolean; revokeClaimDuringLaunchOnce?: boolean; sandboxOutage?: boolean; ownerWaitTimeoutMs?: number; ownerProbeIntervalMs?: number; readProcessStartToken?: (pid: number) => string | undefined; probeHostIdentity?: () => "alive" | "dead" | "unknown"; beforeCreateRunBatch?: () => void | Promise<void>; signalHostIdentity?: (_identity: any, signal: NodeJS.Signals) => boolean; models?: Model<Api>[]; authenticatedProviders?: string[]; agyRelease?: boolean } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "pi-worker-v2-lifecycle-"));
   const runtimeRoot = path.join(root, "runtime"); const workersRoot = path.join(runtimeRoot, "workers"); mkdirSync(workersRoot, { recursive: true });
   const bdPath = path.join(root, "bd"); writeFileSync(bdPath, `#!/usr/bin/env node
@@ -83,7 +84,7 @@ const a=process.argv.slice(2);if(a[0]==='where')console.log(JSON.stringify({pref
     Object.defineProperty(context, "sessionManager", { get: () => { if (invalidated && options.staleOnReload) throw new Error("This extension ctx is stale after session replacement or reload."); return session; } });
     if (options.staleWarningContext) Object.defineProperty(context, "mode", { get: () => { if (invalidated) throw new Error("This extension warning context is stale."); return baseContext.mode; } });
     const tools: ToolDefinition[] = []; const handlers = new Map<string, Function[]>(); const commands = new Map<string, any>(); const renderers = new Map<string, Function>();
-    const api = { registerTool(tool: ToolDefinition) { tools.push(tool); }, registerCommand(name: string, command: any) { commands.set(name, command); }, registerMessageRenderer(name: string, renderer: Function) { renderers.set(name, renderer); }, on(name: string, handler: Function) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); }, sendMessage(message: any) { messageAttempts.push(message); if (options.sendMessageThrows) throw new Error("send acceptance unavailable"); messages.push(message); } } as unknown as ExtensionAPI;
+    const api = { registerTool(tool: ToolDefinition) { tools.push(tool); }, registerCommand(name: string, command: any) { commands.set(name, command); }, registerMessageRenderer(name: string, renderer: Function) { renderers.set(name, renderer); }, on(name: string, handler: Function) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); }, sendMessage(message: Parameters<ExtensionAPI["sendMessage"]>[0], delivery: Parameters<ExtensionAPI["sendMessage"]>[1]) { messageAttempts.push(message); if (options.sendMessageThrows) throw new Error("send acceptance unavailable"); messages.push(message); options.deliver?.(message, delivery); } } as unknown as ExtensionAPI;
     registerWorkerExtension(api, dependencies);
     const call = async (name: string, params: any) => { const tool = tools.find((candidate) => candidate.name === name)!; return tool.execute!("test", params, new AbortController().signal, undefined, context); };
     const event = async (name: string, event: any = {}) => { for (const handler of handlers.get(name) ?? []) await handler(event, context); if (name === "turn_end") await waitFor(() => { const db = openWorkerRegistry(runtimeRoot); const queued = Number((db.database.prepare("SELECT COUNT(*) AS count FROM runs WHERE status='queued'").get() as any).count); db.close(); return queued === 0; }); };
@@ -848,6 +849,30 @@ test("agent_end acknowledges exact same-session completion history without repla
     const visible = JSON.parse((shown.content[0] as any).text);
     assert.equal(visible.notification.state, "delivered"); assert.equal(visible.notification.runId, started.runId);
   } finally { await f.close(); }
+});
+
+test("a worker completion stays send-started and inspectable in a held native queue", async () => {
+  const options: { deliver?: ExtensionAPI["sendMessage"] } = {};
+  const f = await fixture(options);
+  const held = await heldNativeQueue(f.root);
+  options.deliver = held.send;
+  try {
+    const started = receipt(await f.call("worker_run", { runs: [{ action: "start", role: "work", taskIds: ["personal-test"], instructions: "held notice", completionDelivery: "followUp" }] }));
+    await f.event("turn_end");
+    await complete(f, started);
+    await waitFor(() => f.messageAttempts.some(message => message.details?.runId === started.runId));
+    const sent = f.messageAttempts.find(message => message.details?.runId === started.runId);
+    held.verify("worker-run", sent);
+    await f.event("agent_end", { type: "agent_end", messages: [] });
+    assert.equal(f.messageAttempts.filter(message => message.details?.runId === started.runId).length, 1);
+    const db = f.registry();
+    try {
+      const row = db.database.prepare("SELECT state,send_started_at,delivered_at FROM deliveries WHERE run_id=?").get(started.runId)!;
+      assert.equal(row.state, "claimed");
+      assert.ok(row.send_started_at);
+      assert.equal(row.delivered_at, null);
+    } finally { db.close(); }
+  } finally { held.session.dispose(); await f.close(); }
 });
 
 test("message_end acknowledges only the exact managed completion message without replay or steering", async () => {

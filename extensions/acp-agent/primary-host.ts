@@ -58,12 +58,23 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
         return old?.windowObservedAt ? withObservedWindow(model, old.contextWindow, old.windowObservedAt) : model;
       });
     }
-    if (target && target !== state.active) selectAgyAccount(configPath, state.active, target);
-    host.input();
-    if (update) models = await update(models, enrolled?.identity === host.identity ? undefined : host.input);
-    else update = registerLocalAgyPrimary(api, host.input, models, ctx, onContextWindow);
-    enrolled = host;
-    bind();
+    const switching = target !== undefined && (target !== state.active || (!!enrolled && enrolled.identity !== host.identity));
+    const publish = () => {
+      if (epoch !== sessionEpoch || (ctx && !ctx.isIdle())) throw new Error("Pi became busy while closing the previous account.");
+      host.verify();
+      if (target && target !== state.active) selectAgyAccount(configPath, state.active, target);
+      else host.input();
+      enrolled = host;
+      bind();
+    };
+    if (update) {
+      const replace = switching || enrolled?.identity !== host.identity || enrolled?.name !== host.name;
+      models = await update(models, replace ? host.input : undefined,
+        switching ? ctx?.sessionManager.getSessionId() : undefined, publish);
+    } else {
+      publish();
+      update = registerLocalAgyPrimary(api, host.input, models, ctx, onContextWindow, () => enrolled?.enrollment);
+    }
     catalogUnavailable = false;
     sealRejected = false;
     if (discovered) {
@@ -143,10 +154,14 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
         if (!state.active || (name && name !== state.active)) return ctx.ui.notify("That account is not active.", "info");
         if (!await ctx.ui.confirm(`Disconnect ${state.active} from Pi?`, "Saved logins are retained. This does not revoke Google access or stop running workers.")) return;
         if (sessionEpoch !== epoch || !ctx.isIdle()) return;
-        selectAgyAccount(configPath, state.active, null);
-        enrolled = undefined;
-        bind();
-        if (update) await update([]);
+        const disconnect = () => {
+          if (epoch !== sessionEpoch || !ctx.isIdle()) throw new Error("Pi became busy while disconnecting.");
+          selectAgyAccount(configPath, state.active, null);
+          enrolled = undefined;
+          bind();
+        };
+        if (update) await update([], undefined, undefined, disconnect);
+        else disconnect();
         ctx.ui.notify("agy disconnected. Use /agy:switch to reconnect a saved account.", "info");
         return;
       }
@@ -181,7 +196,7 @@ export default async function hostAgyPrimary(api: ExtensionAPI): Promise<void> {
       await load(!exists, ctx, name);
       ctx.ui.notify(`agy: ${name} active. Use /model → All or /scoped-models.`, "info");
     } catch {
-      ctx.ui.notify("Could not update agy accounts. Check the saved profile and connectivity. Use /agy:accounts to check what was saved.", "error");
+      ctx.ui.notify("Could not finish the agy account transition. Check /agy:accounts. If the previous session could not close cleanly, review its effects and switch in a fresh Pi session.", "error");
     } finally { signingIn = false; }
   }
   for (const action of Object.keys(commands) as Action[]) {
@@ -239,6 +254,7 @@ function sealedHost(configPath: string, name: string) {
   const source = inspectManagedPersonalAgyLiveSource(config.credentialSource);
   const runtime: LocalPrimaryInput = {
     agy, bwrap, node: "/usr/bin/node",
+    hostEnrollment: { agentDir: path.dirname(configPath), account: name, identity: source.identitySha256, seal: source.root },
     symlinks: { "/bin": "usr/bin", "/lib": "usr/lib", "/lib64": "usr/lib64", "/sbin": "usr/sbin" },
     login: { keyring: path.join(source.root, "keyring"), cliSeed: path.join(source.root, "antigravity-cli"),
       ...(path.dirname(source.root) === realpathSync(path.dirname(configPath)) && /^agy-login\.[a-zA-Z0-9]{6}$/.test(path.basename(source.root)) ? { enrolledRoot: source.root } : {}) }
@@ -263,7 +279,7 @@ function sealedHost(configPath: string, name: string) {
     if (readAgyAccounts(configPath).active !== name) throw new Error("agy account changed. Use /agy:accounts before continuing.");
     return verify();
   };
-  return { name, verify, input, identity: source.identitySha256 };
+  return { name, verify, input, identity: source.identitySha256, enrollment: runtime.hostEnrollment };
 }
 
 function fresh(timestamp: number) {

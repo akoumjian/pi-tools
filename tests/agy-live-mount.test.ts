@@ -1,5 +1,5 @@
 import { workerAgyLogin } from "../extensions/worker/agy-primary-settings.js";
-import { verifiedPersonalAgyEnvironment, type WorkerLaunchRecord } from "../extensions/worker/runner.js";
+import { verifiedPersonalAgyEnvironment, workerAgySessionEnvironment, type WorkerLaunchRecord } from "../extensions/worker/runner.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,7 +7,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { resolveManagedPersonalAgyActivation, type ManagedPersonalAgyLayout } from "../extensions/acp-agent/managed-personal.js";
+import { resolveManagedPersonalAgyActivation, workerEnrollment, type ManagedPersonalAgyLayout } from "../extensions/acp-agent/managed-personal.js";
 import { MANAGED_PERSONAL_AGY_ADAPTER_PATH as ADAPTER, MANAGED_PERSONAL_AGY_ENV, parseAgyReleaseCapability, parseManagedPersonalAgyGuestSelection } from "../extensions/_shared/agy-personal-contract.js";
 import {
   MANAGED_PERSONAL_AGY_LIVE_PROVISION_SCRIPT,
@@ -454,6 +454,19 @@ test("one Pi enrollment supplies only its sealed source to the exact selected ro
       assert.throws(() => verifiedPersonalAgyEnvironment({ ...record, modelSelection: "agy/gemini-4-carbon:high" }, sandbox), /model mismatch/);
       const env = verifiedPersonalAgyEnvironment(record, sandbox);
       assert.equal(env.includes(l.canary) || env.includes(credentialSource), false);
+      const guest = { PI_WORKER_STATE_ROOT: `/workers/${WORKER_ID}/guest`, PI_WORKER_WORKSPACE_ROOT: `/workers/${WORKER_ID}/guest/workspace` };
+      assert.throws(() => workerAgySessionEnvironment(record), /Missing durable/);
+      assert.deepEqual(workerAgySessionEnvironment({ ...record, personalAgy: undefined }), {});
+      assert.throws(() => workerEnrollment(personalAgy, record.modelSelection, guest), /missing worker/);
+      const bound = { ...record, sessionId: randomUUID(), sessionFile: `${guest.PI_WORKER_STATE_ROOT}/session/session.jsonl`,
+        nativeAgy: { identity: "e".repeat(64), initial: false } };
+      const native = { ...guest, ...workerAgySessionEnvironment(bound) };
+      assert.equal(workerEnrollment(personalAgy, record.modelSelection, native).worker.sessionId, bound.sessionId);
+      assert.ok(!JSON.stringify(native).includes(credentialSource));
+      assert.throws(() => workerAgySessionEnvironment({ ...bound, personalAgy: undefined }), /Unexpected durable/);
+      assert.throws(() => workerEnrollment({ ...personalAgy, runId: "other" }, record.modelSelection, native), /binding/);
+      assert.throws(() => workerEnrollment(personalAgy, "agy/gemini-4-neon:low", native), /binding/);
+      assert.throws(() => workerEnrollment(personalAgy, record.modelSelection, { ...native, PI_WORKER_STATE_ROOT: l.workspace }), /binding/);
       assert.throws(() => verifiedPersonalAgyEnvironment({ ...record, role: role === "work" ? "integration" : "work" }, sandbox));
       assert.throws(() => verifiedPersonalAgyEnvironment({ ...record, modelSelection: "other/model:high" }, sandbox));
     }

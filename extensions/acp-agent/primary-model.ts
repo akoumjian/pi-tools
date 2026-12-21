@@ -8,13 +8,13 @@
  * refuses the turn. It never clamps, substitutes another value, or falls back to another provider.
  *
  * An explicitly configured catalog can relay tool calls into Pi's ordinary top-level dispatch, never directly
- * execute a tool. Pi owns the active transcript; a fresh ACP session receives any prior turns as bounded embedded
- * context, never as replayed turns. Pi-side summary inference is refused. Nothing loads this module automatically.
+ * execute a tool. Pi mirrors turns; host ACP sessions restore natively at matching clean boundaries. A fresh
+ * ACP session receives any prior turns as bounded embedded context, never as replayed turns. Pi-side summary inference is refused. Nothing loads this module automatically.
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Readable, Writable } from "node:stream";
-import { PROTOCOL_VERSION, client, methods, ndJsonStream, type ContentBlock } from "@agentclientprotocol/sdk";
+import { DEFAULT_MAX_MESSAGE_BYTES, PROTOCOL_VERSION, client, methods, ndJsonStream, type ContentBlock } from "@agentclientprotocol/sdk";
 import {
   createAssistantMessageEventStream,
   getCurrentSystemPrompt,
@@ -30,11 +30,15 @@ import {
   type SimpleStreamOptions,
   type TranscriptContext
 } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import type { AgentToolCallOutcome } from "@earendil-works/pi-agent-core";
 import { startPiMcpBridge, type PiMcpBridge } from "./index.js";
+import { MAX_PAGE_SOURCE_BYTES, MAX_RESULT_BYTES, ToolResultPages } from "../_shared/tool-result-pages.js";
+import { admissionTail, hashProjection, type HostAgySession } from "./primary-session.js";
+import { ResumeChannel } from "./primary-resume.js";
+import { AGY_COMPACTION_ENTRY, NativeCompactions } from "./primary-compaction.js";
 
-import { AGY_PRIMARY_PROVIDER, AGY_PRIMARY_API as PRIMARY_API, isAgyPrimaryModel, isGeminiId, AGY_PRIMARY_LEVELS } from "../_shared/agy-primary-route.js";
+import { AGY_CONTEXT_NOTICE, AGY_PRIMARY_PROVIDER, AGY_PRIMARY_API as PRIMARY_API, isAgyPrimaryModel, isGeminiId, AGY_PRIMARY_LEVELS } from "../_shared/agy-primary-route.js";
 export { AGY_PRIMARY_PROVIDER, isAgyPrimaryModel };
 export const AGY_PRIMARY_API = PRIMARY_API as Api;
 /**
@@ -73,6 +77,8 @@ export type AgyPrimaryLaunch = {
   env: NodeJS.ProcessEnv;
   /** Optional private setup packet; delivered on fd 3, separate from ACP stdio. */
   setup?: string;
+  /** Lock description held also by bwrap --sync-fd until the sandbox exits. */
+  syncFd?: number;
   /** Release the private launcher state once the ACP process has stopped. */
   cleanup?(): Promise<void>;
 };
@@ -82,13 +88,15 @@ export type AgyPrimaryProjection = { readonly systemPrompt: string; readonly too
 export type AgyPrimaryOptions = {
   combinations: readonly AgyPrimaryCombination[];
   verifyEnrollment?(): void;
+  acquireSession?(piSessionId: string): HostAgySession | undefined;
+  takeHandoff?(piSessionId: string): (() => Promise<boolean>) | undefined;
   onContextWindow?(id: string, size: number): void;
   /** Exact operator-scoped names; their declarations come from the current Pi request. Default: no tools. */
   tools?: readonly string[] | "active";
   /** Install Pi's final system prompt as the custom agent's instructions, not as a user message. */
   projectSystemPrompt?: boolean;
   /** Host-owned launch for one Pi session. Its guest side connects to the private bridge if present. */
-  launch(piSessionId: string, bridge?: Pick<PiMcpBridge, "socketPath" | "token" | "mcpServer">, projection?: AgyPrimaryProjection): AgyPrimaryLaunch | Promise<AgyPrimaryLaunch>;
+  launch(piSessionId: string, bridge?: Pick<PiMcpBridge, "socketPath" | "token" | "mcpServer">, projection?: AgyPrimaryProjection, lease?: HostAgySession): AgyPrimaryLaunch | Promise<AgyPrimaryLaunch>;
   startupTimeoutMs?: number;
   cancelGraceMs?: number;
 };
@@ -152,7 +160,13 @@ export function agyPrimaryModelConfig(combination: AgyPrimaryCombination): Provi
   };
 }
 
-export function agyPrimaryProviderConfig(options: AgyPrimaryOptions, runtime: AgyPrimaryRuntime): ProviderConfig {
+type Occupancy = { used: number; size: number };
+
+// Older Pi SDKs ignore the optional fork hook; keep the explicit compaction veto below.
+export function agyPrimaryProviderConfig(options: AgyPrimaryOptions, runtime: AgyPrimaryRuntime): ProviderConfig & {
+  providerManagedContext(sessionId: string, modelId: string): Occupancy | undefined;
+  pendingToolContinuation(sessionId: string, modelId: string): string | undefined;
+} {
   validateAgyPrimaryCombinations(options.combinations);
   return {
     name: "Antigravity agy (ACP primary)",
@@ -160,6 +174,8 @@ export function agyPrimaryProviderConfig(options: AgyPrimaryOptions, runtime: Ag
     apiKey: AGY_PRIMARY_NO_PI_CREDENTIAL,
     api: AGY_PRIMARY_API,
     models: options.combinations.map(agyPrimaryModelConfig),
+    providerManagedContext: (sessionId, modelId) => runtime.contextUsage(sessionId, modelId),
+    pendingToolContinuation: runtime.pendingToolContinuation,
     streamSimple: (model, context, streamOptions) => runtime.stream(model, context, streamOptions)
   };
 }
@@ -174,7 +190,11 @@ export function registerAgyPrimaryModel(api: ExtensionAPI, options: AgyPrimaryOp
   const register = (catalog: readonly AgyPrimaryCombination[]) => {
     api.registerProvider(AGY_PRIMARY_PROVIDER, agyPrimaryProviderConfig({ ...options, combinations: catalog }, runtime));
   };
-  const runtime = new AgyPrimaryRuntime(options, register);
+  const runtime = new AgyPrimaryRuntime(options, register, api.events, typeof api.appendEntry === "function");
+  const flush = (ctx: ExtensionContext) => {
+    const data = runtime.compactions(ctx.sessionManager.getSessionId())?.drain();
+    if (data) api.appendEntry(AGY_COMPACTION_ENTRY, data);
+  };
   register(options.combinations);
   api.on("model_select", ({ model }) => {
     if (!isAgyPrimaryModel(model)) return;
@@ -183,15 +203,32 @@ export function registerAgyPrimaryModel(api: ExtensionAPI, options: AgyPrimaryOp
     const current = options.combinations.find(entry => entry.id === model.id);
     if (current && current.contextWindow !== model.contextWindow) register(options.combinations);
   });
-  api.on("session_before_compact", (_event, ctx) => isAgyPrimaryModel(ctx.model) ? { cancel: true } : undefined);
+  api.on("session_before_compact", (event, ctx) => {
+    if (!isAgyPrimaryModel(ctx.model)) return;
+    if (event.reason === "manual") ctx.ui.notify(AGY_CONTEXT_NOTICE, "info");
+    return { cancel: true };
+  });
   api.on("tool_call", (event, ctx) => isAgyPrimaryModel(ctx.model) && event.toolName === "codemode"
     ? { block: true, reason: "Codemode can invoke other inference providers and is not available in an agy primary session." }
     : undefined);
   api.on("session_before_tree", (event, ctx) => isAgyPrimaryModel(ctx.model) && event.preparation.userWantsSummary ? { cancel: true } : undefined);
   // Only the active Pi session's own id may reach agy (requests built outside the agent turn can mint fresh ids).
-  api.on("session_start", (_event, ctx) => { runtime.admitSession(ctx.sessionManager.getSessionId()); });
-  api.on("agent_end", (_event, ctx) => { runtime.abandonTurn(ctx.sessionManager.getSessionId()); });
-  api.on("session_shutdown", async () => { await runtime.dispose(); });
+  const admit = (_event: unknown, ctx: ExtensionContext) => {
+    runtime.admitSession(ctx.sessionManager.getSessionId(), admissionTail(ctx.sessionManager));
+  };
+  api.on("session_start", admit);
+  if (options.acquireSession) api.on("session_tree", admit);
+  api.on("turn_end", (event, ctx) => {
+    if (event.message.role === "assistant" && event.message.provider === AGY_PRIMARY_PROVIDER) {
+      runtime.persisted(ctx.sessionManager.getSessionId(), event.messageEntryId, event.message);
+      // A Pi toolUse segment is not the end of the native prompt.
+      if (event.message.stopReason === "stop") flush(ctx);
+    }
+  });
+  api.on("agent_end", (_event, ctx) => { runtime.abandonTurn(ctx.sessionManager.getSessionId()); flush(ctx); });
+  api.on("session_shutdown", async (_event, ctx) => {
+    try { flush(ctx); } finally { await runtime.dispose(); }
+  });
   return runtime;
 }
 
@@ -200,14 +237,15 @@ type AgentCx = Parameters<Parameters<AcpApp["connectWith"]>[1]>[0];
 type ActiveSession = Awaited<ReturnType<ReturnType<AgentCx["buildSession"]>["start"]>>;
 type SessionUpdate = Extract<Awaited<ReturnType<ActiveSession["nextUpdate"]>>, { kind: "session_update" }>["update"];
 type Selector = { id: string; currentValue: unknown; values: string[] };
-type TurnState = { history: string[]; busy: boolean; poisoned?: string; session?: Promise<AcpPrimarySession>; active?: PrimaryTurn; catalog?: string; systemPrompt?: string };
+type TurnState = { compactions?: NativeCompactions; lease?: HostAgySession; pendingSync?: boolean; nativeId?: string; history: string[]; busy: boolean; occupancy?: Occupancy & { modelId: string }; poisoned?: string; session?: Promise<AcpPrimarySession>; active?: PrimaryTurn; catalog?: string; systemPrompt?: string };
 
 export class AgyPrimaryRuntime {
   private readonly turns = new Map<string, TurnState>();
-  private readonly admitted = new Set<string>();
+  private readonly admitted = new Map<string, string | null | undefined>();
   private readonly options: AgyPrimaryOptions;
 
-  constructor(options: AgyPrimaryOptions, private readonly register?: (catalog: readonly AgyPrimaryCombination[]) => void) {
+  constructor(options: AgyPrimaryOptions, private readonly register?: (catalog: readonly AgyPrimaryCombination[]) => void,
+    private readonly events?: ExtensionAPI["events"], private readonly recordCompactions = false) {
     validateAgyPrimaryCombinations(options.combinations);
     this.options = options;
   }
@@ -227,9 +265,44 @@ export class AgyPrimaryRuntime {
    * Admit one Pi session id. Pi summaries, reports and other requests outside the agent turn may carry a freshly
    * generated session id; those are refused instead of silently starting another agy session.
    */
-  admitSession(piSessionId: string): void {
-    if (typeof piSessionId === "string" && piSessionId.length > 0) this.admitted.add(piSessionId);
+  admitSession(piSessionId: string, leaf?: string | null): void {
+    if (typeof piSessionId === "string" && piSessionId.length > 0) this.admitted.set(piSessionId, leaf);
   }
+
+  // turn_end supplies the ID of the persisted assistant entry. message_end runs before Pi appends it.
+  persisted(piSessionId: string, leaf: string, message: AssistantMessage): void {
+    const state = this.turns.get(piSessionId);
+    if (!state?.lease) return;
+    if (message.stopReason === "error" || message.stopReason === "aborted") {
+      state.lease.recordRefusal(leaf);
+      return;
+    }
+    if (message.stopReason !== "stop" || !state.pendingSync) return;
+    state.pendingSync = false;
+    try {
+      this.options.verifyEnrollment?.();
+      if (state.history.at(-1) !== fingerprint(message)) throw new Error("Pi changed the completed agy reply.");
+      state.lease.complete(leaf, state.history);
+    } catch {
+      state.poisoned = "the completed turn could not be synchronized with Pi";
+      throw new Error(`agy reply was delivered but not synchronized. Check its effects; start ${state.lease.recovery}.`);
+    }
+  }
+
+  compactions(piSessionId: string) { return this.turns.get(piSessionId)?.compactions; }
+
+  contextUsage(piSessionId: string, modelId: string): Occupancy | undefined {
+    const state = this.turns.get(piSessionId);
+    const snapshot = state?.occupancy;
+    if (state?.poisoned || snapshot?.modelId !== modelId) return;
+    return { used: snapshot.used, size: snapshot.size };
+  }
+
+  /** Pi matches the pending call against its own completed tool batch before allowing queued input. */
+  readonly pendingToolContinuation = (piSessionId: string, modelId: string): string | undefined => {
+    const turn = this.turns.get(piSessionId)?.active;
+    return turn?.modelId === modelId ? turn.waiting?.call.id : undefined;
+  };
 
   abandonTurn(piSessionId: string): void {
     this.turns.get(piSessionId)?.active?.abort();
@@ -243,7 +316,9 @@ export class AgyPrimaryRuntime {
       this.admitted.delete(id);
       state?.active?.abort();
       const session = await state?.session?.catch(() => undefined);
-      await session?.close();
+      try {
+        if (session) await session.close(state?.lease);
+      } finally { state?.lease?.close(); }
     }));
   }
 
@@ -252,13 +327,23 @@ export class AgyPrimaryRuntime {
     let state: TurnState | undefined;
     let turn: PrimaryTurn | undefined;
     let ownsTurn = false;
+    let attempted = false;
     try {
-      this.options.verifyEnrollment?.();
       const combination = this.options.combinations.find((entry) => entry.id === model.id);
       if (!combination || !isAgyPrimaryModel(model)) throw new AgyPrimaryRefusal("model is not a verified agy primary model.");
       const piSessionId = options?.sessionId;
       if (!piSessionId) throw new AgyPrimaryRefusal("no Pi session identity; agy owns its context and runs no detached or summary requests.");
       if (!this.admitted.has(piSessionId)) throw new AgyPrimaryRefusal("the request is not bound to an active Pi session; detached or summary requests are not sent to agy.");
+      state = this.turns.get(piSessionId) ?? { history: [], busy: false };
+      this.turns.set(piSessionId, state);
+      // Leave positive first-use evidence even when the first verification or startup fails.
+      if (!state.lease) {
+        const lease = this.options.acquireSession?.(piSessionId);
+        try { lease?.noteFirstInput(this.admitted.get(piSessionId)); }
+        catch (error) { lease?.close(); throw error; }
+        state.lease = lease;
+      }
+      this.options.verifyEnrollment?.();
       const thought = expectedThought(combination, options?.reasoning ?? "off");
       const pair = JSON.stringify([model.id, thought]);
       const tools = getCurrentTools(context.messages);
@@ -268,9 +353,7 @@ export class AgyPrimaryRuntime {
       if (systemPrompt !== undefined && (Buffer.byteLength(systemPrompt) > 512 * 1024 || systemPrompt.includes("\0"))) {
         throw new AgyPrimaryRefusal("Pi's system prompt exceeds the supported agent instruction format.");
       }
-      state = this.turns.get(piSessionId) ?? { history: [], busy: false };
-      this.turns.set(piSessionId, state);
-      if (state.poisoned) throw new AgyPrimaryRefusal(`the agy session is no longer trustworthy (${state.poisoned}); start a new Pi session.`);
+      if (state.poisoned) throw new AgyPrimaryRefusal(`the agy session is no longer trustworthy (${state.poisoned}); start ${state.lease?.recovery ?? "a new Pi session"}.`);
       const catalog = JSON.stringify([...tools].sort((a, b) => a.name.localeCompare(b.name)));
       if (JSON.stringify(names) !== JSON.stringify(authorized) || new Set(names).size !== names.length) {
         if (authorized.length === 0) throw new AgyPrimaryRefusal(`this candidate relays no Pi tools to agy, and the request declares ${tools.length}.`);
@@ -279,35 +362,74 @@ export class AgyPrimaryRuntime {
       const verifyProjection = () => {
         if (state!.catalog !== undefined && state!.catalog !== catalog) throw new AgyPrimaryRefusal("the active Pi tool catalog does not match this session's authorized catalog.");
         if (state!.systemPrompt !== undefined && state!.systemPrompt !== systemPrompt) {
-          throw new AgyPrimaryRefusal("Pi's system prompt changed. Start a new agy session so it can use the new instructions.");
+          throw new AgyPrimaryRefusal(`Pi's system prompt changed. Start ${state!.lease?.recovery ?? "a new agy session"} so it can use the new instructions.`);
         }
       };
       if (state.active?.waiting) {
         verifyProjection();
-        state.active.resume(initial, pair, context.messages, options?.signal);
+        state.active.resume(initial, pair, context.messages, options?.signal,
+          this.events && names.includes("read_many") ? { events: this.events, piSessionId, modelId: model.id } : undefined);
         return; // The existing ACP prompt owns this segment now.
       }
       if (state.busy) throw new AgyPrimaryRefusal("another agy turn is already running for this session.");
       state.busy = true;
       ownsTurn = true;
       const next = nextTurn(context.messages);
-      const reuse = state.session !== undefined && sameHistory(state.history, next.prefix);
+      const history = [...next.prefix, next.user];
+      const selection = { model: model.id, thought: thought ?? null, systemHash: hashProjection(systemPrompt ?? ""), toolsHash: hashProjection(catalog) };
+      const leaf = state.lease?.leaf;
+      const approve = this.options.takeHandoff?.(piSessionId);
+      const plan = state.lease?.match(selection, [...next.prior, next.last], history);
+      const resumeId = plan?.resumeId;
+      // Unleased workers can also receive context immediately before a trigger.
+      // Reuse only a live exact prefix followed solely by new user input. Never
+      // infer delivery across failures, filtered messages or a different branch.
+      let synchronized = plan ? history.slice(0, plan.boundary) : next.prefix;
+      let texts = plan?.texts ?? [next.text];
+      if (!state.lease && state.session && state.history.length && next.prefix.length > state.history.length) {
+        const prefix = next.prefix.slice(0, state.history.length);
+        const count = history.length - prefix.length;
+        const boundary = context.messages.at(-count - 1);
+        const inputs = context.messages.slice(-count);
+        if (boundary?.role === "assistant" && boundary.stopReason === "stop" && boundary.provider === model.provider &&
+            boundary.model === model.id && fingerprint(boundary) === state.history.at(-1) && sameHistory(state.history, prefix) &&
+            inputs.every(input => input.role === "user")) {
+          synchronized = prefix;
+          texts = inputs.map(input => textOnly(input.content, "queued agy input must be text"));
+        }
+      }
+      const reuse = state.session !== undefined && sameHistory(state.history, synchronized) &&
+        (!state.lease || (!!plan && state.nativeId === resumeId));
       if (reuse) verifyProjection();
-      const prompt: ContentBlock[] = [{ type: "text", text: next.text }];
-      if (!reuse && next.prior.length) prompt.push(embedPiHistory(next.prior));
-      turn = new PrimaryTurn(initial, [...next.prefix, next.user], pair, thought, options?.signal);
+      if (!reuse || state.occupancy?.modelId !== model.id) state.occupancy = undefined;
+      // One native request, one text block per known-undelivered input, in Pi order.
+      const prompt: ContentBlock[] = texts.map(text => ({ type: "text", text }));
+      if (state.lease && !plan) state.lease.checkHandoffInput(this.admitted.get(piSessionId), next.text);
+      if (!reuse && !plan && next.prior.length) {
+        if (state.lease) assertSettledHandoff(next.prior);
+        prompt.push(embedPiHistory(next.prior));
+      }
+      turn = new PrimaryTurn(initial, history, pair, thought, options?.signal);
       state.active = turn;
       const { signal } = turn;
+      if (state.lease && !plan && !state.lease.switchConfirmed) {
+        if (!approve || !await untilAborted(approve(), signal, "agy handoff cancelled.")) {
+          const target = state.lease.isWorker ? "a new worker" : "a new Pi session or explicitly fork for handoff";
+          throw new AgyPrimaryRefusal(`Cannot prove agy continuity. Check the previous turn and choose ${target}. No prompt sent.`);
+        }
+      }
       if (options?.onPayload) {
         const payload = { prompt: structuredClone(prompt) };
         const replaced = await options.onPayload(payload, model);
         if (replaced !== undefined && replaced !== payload) throw new AgyPrimaryRefusal("a provider-request hook replaced the agy prompt payload.");
       }
+      if (leaf !== state.lease?.leaf) throw new AgyPrimaryRefusal("Pi branch changed before agy startup.");
       if (!reuse && state.session) {
         // A branch edit or turns from another provider are not appended to stale vendor context.
         const previous = state.session;
-        await (await untilAborted(previous.catch(() => undefined), signal, "the turn was aborted before agy was ready."))?.close();
+        await (await untilAborted(previous.catch(() => undefined), signal, "the turn was aborted before agy was ready."))?.close(state.lease);
         state.session = undefined;
+        state.nativeId = undefined;
         state.history = [];
         state.catalog = undefined;
         state.systemPrompt = undefined;
@@ -317,21 +439,31 @@ export class AgyPrimaryRuntime {
       if (!starting) {
         const owner = state;
         const projection = systemPrompt === undefined ? undefined : { systemPrompt, toolNames: names };
-        const launched = this.startSession(owner, piSessionId, tools, projection);
+        const launched = this.startSession(owner, piSessionId, tools, projection, resumeId);
         owner.session = launched;
         launched.then(() => {
           owner.catalog = catalog;
           owner.systemPrompt = systemPrompt;
+          if (plan) {
+            owner.nativeId = resumeId;
+            owner.history = synchronized;
+          }
         }, () => { if (owner.session === launched) owner.session = undefined; });
         starting = launched;
       }
       const session = await untilAborted(starting, signal, "the turn was aborted before agy was ready.");
-      await session.confirm(combination.acpModel, thought, signal);
+      await session.confirm(combination.acpModel, thought, signal, !!state.lease && reuse);
       this.options.verifyEnrollment?.();
+      if (this.turns.get(piSessionId) !== state || signal.aborted) throw new AgyPrimaryRefusal("Pi session changed before dispatch.");
+      if (state.lease) {
+        if (leaf !== state.lease.leaf) throw new AgyPrimaryRefusal("Pi branch changed during agy startup.");
+        state.lease.verify();
+        session.checkReady(prompt, signal);
+      }
       initial.start(thought);
       let delivered = false;
       let stopReason: string;
-      let observedWindow: number | undefined;
+      let occupancy: Occupancy | undefined;
       try {
         stopReason = await session.prompt(prompt, signal, (update) => {
           switch (update.sessionUpdate) {
@@ -349,10 +481,14 @@ export class AgyPrimaryRuntime {
               return session.applyConfigUpdate(update.configOptions);
             case "usage_update":
               // This is context occupancy, not billable or per-turn assistant usage.
-              observedWindow = update.size;
+              occupancy = { used: update.used, size: update.size };
               return;
           }
-        }, () => { delivered = true; });
+        }, () => { delivered = true; }, () => {
+          attempted = true;
+          state!.lease?.begin(session.id, selection);
+          state!.nativeId = session.id;
+        });
         if (turn.waiting) throw new AgyPrimaryRefusal("agy stopped without receiving its outstanding Pi result.");
         if (stopReason === "cancelled") { turn.abort(); throw new AgyPrimaryRefusal("agy primary turn was cancelled."); }
         if (stopReason === "refusal") throw new AgyPrimaryRefusal("agy refused this turn.");
@@ -370,20 +506,24 @@ export class AgyPrimaryRuntime {
         }
         // Publish only after all updates (including config drift checks) and a valid stop.
         // A stale enrollment or a metadata/cache failure must not replay a delivered turn.
-        if (observedWindow !== undefined && !signal.aborted && this.turns.get(piSessionId) === state &&
-            this.options.combinations.includes(combination)) {
+        state.occupancy = undefined;
+        if (occupancy && !signal.aborted && this.turns.get(piSessionId) === state && this.options.combinations.includes(combination)) {
           try {
             this.options.verifyEnrollment?.();
-            const updated = withObservedWindow(combination, observedWindow);
-            const catalog = this.options.combinations.map(entry => entry === combination ? updated : entry);
-            // Re-observing the same capacity renews its timestamp, not selector authority.
-            if (!combination.windowObservedAt || combination.contextWindow !== observedWindow) this.register?.(catalog);
-            this.options.combinations = catalog;
-            this.options.onContextWindow?.(combination.id, observedWindow);
+            state.occupancy = { ...occupancy, modelId: model.id };
+            // Display current occupancy each turn; only the first sample can update the catalog.
+            if (session.samplingWindow) {
+              const updated = withObservedWindow(combination, occupancy.size);
+              const catalog = this.options.combinations.map(entry => entry === combination ? updated : entry);
+              if (!combination.windowObservedAt || combination.contextWindow !== occupancy.size) this.register?.(catalog);
+              this.options.combinations = catalog;
+              this.options.onContextWindow?.(combination.id, occupancy.size);
+            }
           } catch { /* Observation is advisory. The next turn still requires fresh admission. */ }
         }
         segment.done("stop");
         state.history = [...turn.history, fingerprint(segment.output)];
+        state.pendingSync = !!state.lease;
       } catch (error) {
         if (delivered || !(error instanceof AgyPrimaryRefusal)) {
           state.poisoned = "previous turn did not complete";
@@ -396,7 +536,11 @@ export class AgyPrimaryRuntime {
     } catch (error) {
       if (!ownsTurn && state?.active?.waiting) state.active.abort();
       const message = error instanceof AgyPrimaryRefusal ? error.message : `agy primary refused: ${error instanceof Error ? error.message : String(error)}`;
-      (turn ? turn.segment : initial)?.error(options?.signal?.aborted ? "aborted" : "error", message);
+      const failed = turn ? turn.segment : initial;
+      failed?.error(options?.signal?.aborted ? "aborted" : "error", message);
+      if (!attempted && failed === initial && state?.lease && !state.poisoned && (ownsTurn || !state.busy)) {
+        state.lease.expectRefusal(output);
+      }
     } finally {
       if (ownsTurn && state) {
         turn?.dispose();
@@ -406,7 +550,7 @@ export class AgyPrimaryRuntime {
     }
   }
 
-  private async startSession(state: TurnState, piSessionId: string, tools: Tool[], projection: AgyPrimaryProjection | undefined): Promise<AcpPrimarySession> {
+  private async startSession(state: TurnState, piSessionId: string, tools: Tool[], projection: AgyPrimaryProjection | undefined, resumeId?: string): Promise<AcpPrimarySession> {
     const timeout = this.options.startupTimeoutMs ?? 60_000;
     const bridge = tools.length ? await startPiMcpBridge({ getActiveTools: () => tools.map(t => t.name) }, {
       tools,
@@ -416,9 +560,14 @@ export class AgyPrimaryRuntime {
       }
     }, undefined, undefined, "agy-pi-tools") : undefined;
     try {
-      const launch = await this.options.launch(piSessionId, bridge, projection);
+      const launch = await this.options.launch(piSessionId, bridge, projection, state.lease);
       try {
-        return await AcpPrimarySession.start(launch, timeout, this.options.cancelGraceMs ?? 5_000, bridge, tools.map(t => t.name));
+        state.lease?.opening(resumeId);
+        if (this.recordCompactions) state.compactions ??= new NativeCompactions();
+        const session = await AcpPrimarySession.start(launch, timeout, this.options.cancelGraceMs ?? 5_000,
+          bridge, tools.map(t => t.name), resumeId, state.lease, state.compactions);
+        state.lease?.attached(session.id);
+        return session;
       } catch (error) {
         await launch.cleanup?.();
         throw error;
@@ -468,22 +617,22 @@ class PrimarySegment {
 
 /** One prompt can span several Pi stream segments while ACP waits for top-level Pi dispatch. */
 class PrimaryTurn {
+  readonly modelId: string;
   private readonly controller = new AbortController();
-  private readonly lifetime = AbortSignal.timeout(240_000);
   readonly signal: AbortSignal;
-  private count = 0;
+  private pages?: ToolResultPages;
   waiting?: { call: ToolCall; settle: (message: ToolResultMessage) => void };
   segment: PrimarySegment | undefined;
   constructor(segment: PrimarySegment, readonly history: string[], private readonly pair: string, private readonly thought: string | undefined, private readonly sourceSignal?: AbortSignal) {
+    this.modelId = segment.output.model;
     this.segment = segment;
-    this.signal = AbortSignal.any([this.controller.signal, this.lifetime, ...(sourceSignal ? [sourceSignal] : [])]);
+    this.signal = sourceSignal ? AbortSignal.any([this.controller.signal, sourceSignal]) : this.controller.signal;
   }
   abort(): void { this.controller.abort(); }
   dispose(): void { this.abort(); this.waiting = undefined; }
 
   async requestTool(name: string, args: unknown): Promise<AgentToolCallOutcome> {
     if (this.signal.aborted || !this.segment || this.waiting) throw new AgyPrimaryRefusal("there is already a Pi tool continuation or the turn is closed.");
-    if (++this.count > 12) throw new AgyPrimaryRefusal("the Pi tool-call limit for this turn was reached.");
     if (!isRecord(args) || Buffer.byteLength(JSON.stringify(args)) > 16_384) throw new AgyPrimaryRefusal("Pi tool input must be a bounded JSON object.");
     const call: ToolCall = { type: "toolCall", id: `agy-${randomUUID()}`, name, arguments: args };
     const from = this.segment;
@@ -495,7 +644,8 @@ class PrimaryTurn {
     return { toolCall: call, result: { content: received.content, details: {} }, isError: received.isError };
   }
 
-  resume(segment: PrimarySegment, pair: string, messages: readonly Message[], signal: AbortSignal | undefined): void {
+  resume(segment: PrimarySegment, pair: string, messages: readonly Message[], signal: AbortSignal | undefined,
+    reader?: { events: ExtensionAPI["events"]; piSessionId: string; modelId: string }): void {
     const pending = this.waiting;
     const observed = transcriptMessages(messages);
     const result = observed.at(-1);
@@ -504,15 +654,43 @@ class PrimaryTurn {
         !sameHistory(this.history, observed.slice(0, -1).map(fingerprint))) {
       throw new AgyPrimaryRefusal("the Pi tool result does not match the outstanding agy continuation.");
     }
-    if (result.content.some(block => block.type !== "text") || Buffer.byteLength(JSON.stringify(result.content)) > 65_536) {
-      throw new AgyPrimaryRefusal("Pi tool results for this session must be bounded text.");
-    }
+    const content = boundedResultContent(result);
+    const bytes = Buffer.byteLength(content);
+    // Keep history append-only: signed cursors address immutable fingerprint suffixes.
+    // Record the full Pi result, never its transport projection. A page read is
+    // another independently authorized Pi call, not a retry of this call.
     this.history.push(fingerprint(result));
+    let reply = result;
+    if (bytes > MAX_RESULT_BYTES) {
+      if (reader) this.pages ??= new ToolResultPages(reader.events, reader.piSessionId, reader.modelId, this.signal, this.history, () => this.waiting?.call);
+      const page = this.pages?.first(content, result.isError);
+      if (!page) throw new AgyPrimaryRefusal("Pi tool results for this session must be bounded text. Larger results require the active native read_many page reader.");
+      reply = { ...result, content: [{ type: "text", text: page.text }] };
+    }
     this.waiting = undefined;
     this.segment = segment;
     segment.start(this.thought);
-    pending.settle(result);
+    pending.settle(reply);
   }
+}
+
+// Only final, ordinary text crosses this boundary. Reject grossly oversized
+// or malformed values before building a serialized copy of the whole result.
+function boundedResultContent(result: ToolResultMessage): string {
+  const unsupported = "Pi tool results for this session must be bounded text.";
+  const limit = `Pi tool result exceeds the ${MAX_PAGE_SOURCE_BYTES}-byte paging source limit.`;
+  if (!Array.isArray(result.content) || typeof result.isError !== "boolean") throw new AgyPrimaryRefusal(unsupported);
+  let remaining = MAX_PAGE_SOURCE_BYTES;
+  for (const block of result.content) {
+    if (block?.type !== "text" || typeof block.text !== "string" || Object.keys(block).some(key => key !== "type" && key !== "text")) {
+      throw new AgyPrimaryRefusal(unsupported);
+    }
+    remaining -= Buffer.byteLength(block.text) + 25; // minimum object overhead, before JSON escaping
+    if (remaining < 0) throw new AgyPrimaryRefusal(limit);
+  }
+  const serialized = JSON.stringify(result.content);
+  if (Buffer.byteLength(serialized) > MAX_PAGE_SOURCE_BYTES) throw new AgyPrimaryRefusal(limit);
+  return serialized;
 }
 
 function expectedThought(combination: AgyPrimaryCombination, level: PiThinkingLevel): string | undefined {
@@ -549,7 +727,7 @@ function nextTurn(messages: readonly Message[]) {
   if (!last || last.role !== "user") throw new AgyPrimaryRefusal("the request does not end with a new user message.");
   const text = textOnly(last.content, "this candidate relays text-only user turns.");
   if (text.trim().length === 0) throw new AgyPrimaryRefusal("the user turn is empty.");
-  return { text, user: fingerprint(last), prior, prefix: prior.map(fingerprint) };
+  return { text, last, user: fingerprint(last), prior, prefix: prior.map(fingerprint) };
 }
 
 function textOnly(content: string | readonly { type: string; text?: string }[], refusal: string): string {
@@ -558,6 +736,28 @@ function textOnly(content: string | readonly { type: string; text?: string }[], 
     if (block.type !== "text" || typeof block.text !== "string") throw new AgyPrimaryRefusal(refusal);
     return block.text;
   }).join("\n");
+}
+
+/** Never infer a missing tool outcome, or transfer a partially dispatched group as settled history. */
+function assertSettledHandoff(prior: readonly Message[]) {
+  const pending = new Map<string, string>();
+  const seen = new Set<string>();
+  const refused = () => new AgyPrimaryRefusal("A tool outcome in this Pi branch is ambiguous. Check its effects before handoff.");
+  for (const message of prior) {
+    if (message.role === "toolResult") {
+      if (pending.get(message.toolCallId) !== message.toolName) throw refused();
+      pending.delete(message.toolCallId);
+    } else {
+      if (pending.size) throw refused();
+      if (message.role === "assistant") for (const block of message.content) {
+        if (block.type !== "toolCall") continue;
+        if (seen.has(block.id)) throw refused();
+        seen.add(block.id);
+        pending.set(block.id, block.name);
+      }
+    }
+  }
+  if (pending.size) throw refused();
 }
 
 /** Only ordinary Pi context crosses the boundary. No signatures, IDs, private reasoning, or tool-state records. */
@@ -657,14 +857,114 @@ export function geminiCombination(id: string, levels: string[]): AgyPrimaryCombi
     contextWindow: neon ? 1_000_000 : 65_536, maxTokens: 4096 };
 }
 
+/** Attribute content at the child's stdout read, *before* SDK message dispatch. The SDK
+ * consumes one JSON-RPC message per task; an ordinary web transform can run a turn late.
+ * Keep the SDK codec for protocol handling, including malformed input and size limits. */
+export function primaryInput(stdout: Readable, gate: { window?: { id: unknown } }) {
+  let lineWindow: typeof gate.window;
+  let fragments: Buffer[] = [];
+  let size = 0;
+  let terminal = false;
+  // The Node pipe may report error, EOF and close in succession. Only the first
+  // terminal event (including SDK cancellation) owns the web stream transition.
+  function stop() {
+    if (terminal) return false;
+    terminal = true;
+    fragments = [];
+    size = 0;
+    return true;
+  }
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      function fail(error: unknown) {
+        if (!stop()) return;
+        controller.error(error);
+        stdout.destroy();
+      }
+      function finish() {
+        const line = fragments.length === 1 ? fragments[0]! : Buffer.concat(fragments, size);
+        fragments = [];
+        size = 0;
+        let frame: unknown;
+        try { frame = JSON.parse(line.toString("utf8").trim()); } catch { /* leave invalid frames to the SDK */ }
+        if (isRecord(frame)) {
+          if (!("method" in frame) && gate.window && frame.id === gate.window.id) gate.window = undefined;
+          if (frame.method === methods.client.session.update && !("id" in frame) && isRecord(frame.params?.update)) {
+            const kind = frame.params.update.sessionUpdate;
+            const content = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"];
+            // A frame beginning outside this request cannot belong to its reply, even
+            // when the newline is delivered later. Resume replay still goes to the refusal gate.
+            if (content.includes(kind)) {
+              if (!gate.window) return;
+              if (lineWindow !== gate.window) {
+                // Partial content spanning two request windows has no reliable owner.
+                throw new Error("Ambiguous agy content across requests.");
+              }
+            }
+          }
+        }
+        controller.enqueue(line);
+      }
+      stdout.on("error", fail);
+      stdout.once("close", () => fail(new Error("agy ACP stdout closed before EOF.")));
+      stdout.once("end", () => {
+        if (terminal) return;
+        try {
+          if (size) finish();
+        } catch (error) { fail(error); return; }
+        if (stop()) controller.close();
+      });
+      stdout.on("data", (chunk: Buffer) => {
+        if (terminal) return;
+        try {
+          for (let offset = 0; offset < chunk.length;) {
+            if (!size) lineWindow = gate.window;
+            const lf = chunk.indexOf(10, offset);
+            const end = lf < 0 ? chunk.length : lf + 1;
+            size += end - offset;
+            if (size > DEFAULT_MAX_MESSAGE_BYTES + 2) throw new Error("Oversized agy ACP frame.");
+            fragments.push(chunk.subarray(offset, end));
+            if (lf !== -1) finish();
+            offset = end;
+          }
+          // Classify this entire OS read synchronously, then apply byte backpressure
+          // before receiving another. Partial lines keep the existing SDK byte limit.
+          if ((controller.desiredSize ?? 0) <= 0) stdout.pause();
+        } catch (error) { fail(error); }
+      });
+    },
+    pull() { if (!terminal) stdout.resume(); },
+    cancel() { if (stop()) stdout.destroy(); }
+  }, { highWaterMark: stdout.readableHighWaterMark, size: bytes => bytes.byteLength });
+}
+
+function primaryWire(stdin: Writable, stdout: Readable) {
+  const gate: { window?: { id: unknown } } = {};
+  const input = primaryInput(stdout, gate);
+  const stream = ndJsonStream(Writable.toWeb(stdin) as WritableStream<Uint8Array>, input);
+  const writer = stream.writable.getWriter();
+  stream.writable = new WritableStream({
+    write(message) {
+      if ("method" in message && "id" in message &&
+          (message.method === methods.agent.session.prompt || message.method === methods.agent.session.resume)) {
+        gate.window = { id: message.id };
+      }
+      return writer.write(message);
+    },
+    close: () => writer.close(),
+    abort: error => writer.abort(error)
+  });
+  return stream;
+}
+
 class AcpPrimarySession {
   private configOptions: unknown;
   private confirmed: { model: string; thought: string | undefined } | undefined;
   private exited = false;
-  // Usage notifications have no prompt ID. Sample only the first prompt for each
-  // confirmed model on this ACP backend. This excludes queued and between-prompt
-  // updates, not a mislabelled notification delivered inside a valid prompt.
+  // Usage notifications have no prompt ID. Keep durable size sampling limited to the
+  // first confirmed prompt per model, even though each turn can update the display.
   private readonly sampledModels = new Set<string>();
+  samplingWindow = false;
   private acceptingUsage = false;
   private termination?: Promise<void>;
   /** Set when agy did not stop within the cancellation grace; the session must be reaped and never reused. */
@@ -673,10 +973,11 @@ class AcpPrimarySession {
   private constructor(
     private readonly child: ChildProcess,
     private readonly agent: AgentCx,
-    private readonly session: ActiveSession,
+    private readonly session: ActiveSession | ResumeChannel,
     private readonly release: () => void,
     private readonly cancelGraceMs: number,
-    private readonly embeddedContext: boolean,
+    readonly embeddedContext: boolean,
+    private readonly canClose: boolean,
     private readonly bridge?: PiMcpBridge,
     private readonly cleanup?: () => Promise<void>
   ) {
@@ -684,10 +985,14 @@ class AcpPrimarySession {
     child.once("exit", () => { this.exited = true; });
   }
 
-  static async start(launch: AgyPrimaryLaunch, startupTimeoutMs: number, cancelGraceMs: number, bridge?: PiMcpBridge, names: string[] = []): Promise<AcpPrimarySession> {
+  get id() { return this.session.sessionId; }
+
+  static async start(launch: AgyPrimaryLaunch, startupTimeoutMs: number, cancelGraceMs: number, bridge?: PiMcpBridge, names: string[] = [], resumeId?: string, lease?: HostAgySession, compactions?: NativeCompactions): Promise<AcpPrimarySession> {
     const child = spawn(launch.command, [...launch.args], {
-      cwd: launch.cwd, env: launch.env, shell: false,
-      stdio: launch.setup === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", "pipe"], windowsHide: true
+      // Keep the host bwrap monitor out of the terminal's foreground process group. It remains
+      // owned/reaped by Pi, with --die-with-parent. This does not immunize it from cgroup kills.
+      cwd: launch.cwd, env: launch.env, shell: false, detached: launch.syncFd !== undefined,
+      stdio: ["pipe", "pipe", "pipe", launch.setup === undefined ? "ignore" : "pipe", launch.syncFd ?? "ignore"], windowsHide: true
     });
     if (launch.setup !== undefined) {
       const setup = child.stdio[3] as Writable;
@@ -697,9 +1002,9 @@ class AcpPrimarySession {
     }
     child.stderr?.resume();
     if (!child.stdin || !child.stdout) throw new AgyPrimaryRefusal("agy did not expose stdio pipes.");
-    const stream = ndJsonStream(Writable.toWeb(child.stdin) as WritableStream<Uint8Array>, Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>);
-    // ActiveSession queues notifications even outside prompts. Exclude stale snapshots at
-    // ingress, before SDK parsing/queueing (malformed optional telemetry must not kill a turn).
+    const stream = primaryWire(child.stdin, child.stdout);
+    // Keep the existing optional usage validation before SDK dispatch. This lazy
+    // transform is NOT a wire-arrival timestamp or an identifier for content.
     // Only one client request can be outstanding here; its reply ends the prompt window.
     let owner: AcpPrimarySession | undefined;
     stream.readable = stream.readable.pipeThrough(new TransformStream({
@@ -716,6 +1021,14 @@ class AcpPrimarySession {
       }
     }));
     const app = client({ name: "pi-agy-primary" });
+    let restored: ResumeChannel | undefined;
+    // Observe the SDK's typed notification exactly once on new and resumed channels.
+    // The normal update queues remain responsible for prompt output, not compaction.
+    let thread = resumeId;
+    if (resumeId || compactions) app.onNotification(methods.client.session.update, ({ params }) => {
+      if (params.sessionId === thread) compactions?.observe(params);
+      restored?.notify(params);
+    });
     // A permission response only allows reaching Pi's private bridge, never execution of the arguments.
     app.onRequest(methods.client.session.requestPermission, async ({ params }) => bridge?.permission?.acknowledge(params) ?? { outcome: { outcome: "cancelled" as const } });
     const startup = AbortSignal.timeout(startupTimeoutMs);
@@ -727,13 +1040,24 @@ class AcpPrimarySession {
         child.once("exit", exitBeforeReady);
         child.once("error", (error) => reject(new AgyPrimaryRefusal(`agy could not start: ${error.message}`)));
         app.connectWith(stream, async (agent) => {
-          const initialized = await agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: { name: "pi-agy-primary", version: "0.1.0" } }, { cancellationSignal: startup, stopWaitingOnCancel: true });
+          const initialized = await agent.request(methods.agent.initialize, { protocolVersion: PROTOCOL_VERSION, clientCapabilities: compactions ? { session: { compaction: {} } } : {}, clientInfo: { name: "pi-agy-primary", version: "0.1.0" } }, { cancellationSignal: startup, stopWaitingOnCancel: true });
           if (initialized.protocolVersion !== PROTOCOL_VERSION) throw new AgyPrimaryRefusal(`agy selected unsupported ACP protocol ${initialized.protocolVersion}.`);
-          const session = await agent.buildSession({ cwd: launch.sessionCwd ?? launch.cwd, mcpServers: [] }).start({ cancellationSignal: startup, stopWaitingOnCancel: true });
+          const cwd = launch.sessionCwd ?? launch.cwd;
+          const canClose = !!initialized.agentCapabilities?.sessionCapabilities?.close;
+          if (lease && !canClose) throw new AgyPrimaryRefusal("agy did not advertise session/close. No durable prompt sent.");
+          if (resumeId) {
+            if (!initialized.agentCapabilities?.sessionCapabilities?.resume) {
+              throw new AgyPrimaryRefusal(`Native agy resume is unavailable. Check prior effects and use ${lease?.recovery ?? "a separate Pi session"}; no prompt sent.`);
+            }
+            restored = new ResumeChannel(resumeId);
+            await restored.attach(agent, cwd, startup, lease?.recovery);
+          }
+          const session = restored ?? await agent.buildSession({ cwd, mcpServers: [] }).start({ cancellationSignal: startup, stopWaitingOnCancel: true });
+          thread = session.sessionId;
           if (bridge) await bridge.waitForDiscovery(names, startup);
           child.off("exit", exitBeforeReady);
           owner = new AcpPrimarySession(child, agent, session, release, cancelGraceMs,
-            initialized.agentCapabilities?.promptCapabilities?.embeddedContext === true, bridge, launch.cleanup);
+            initialized.agentCapabilities?.promptCapabilities?.embeddedContext === true, canClose, bridge, launch.cleanup);
           resolve(owner);
           await held;
           session.dispose();
@@ -768,9 +1092,14 @@ class AcpPrimarySession {
   }
 
   /** Require exact offer membership before changing each selector and recheck the final pair. */
-  async confirm(model: string, thought: string | undefined, signal: AbortSignal | undefined): Promise<void> {
+  async confirm(model: string, thought: string | undefined, signal: AbortSignal | undefined, reusedHostChannel: boolean): Promise<void> {
     if (this.exited) throw new AgyPrimaryRefusal("agy is no longer running.");
     this.confirmed = undefined;
+    // The agent can finish its last write in a separate OS read, after Pi has already
+    // prepared another turn. Re-confirm an unchanged selector on a reused channel too:
+    // the config response is ordered after those earlier bytes, unlike a timer or a
+    // lazy SDK read. Never infer or retry when that acknowledgement is missing.
+    let needsFence = reusedHostChannel;
     const offered = (category: "model" | "thought_level", value: string, phase: "before" | "after-set" | "final"): Selector => {
       const found = selector(this.configOptions, category);
       if (found.values.includes(value)) return found;
@@ -785,8 +1114,9 @@ class AcpPrimarySession {
     if (thought !== undefined && (current.currentValue === model || initialLevels.some(level => level.currentValue === thought))) {
       offered("thought_level", thought, "before");
     }
-    if (current.currentValue !== model) {
+    if (current.currentValue !== model || (needsFence && thought === undefined)) {
       await this.set(current.id, model, signal);
+      needsFence = false;
       current = offered("model", model, "after-set");
       if (current.currentValue !== model) throw new AgyPrimaryRefusal(`agy did not confirm the verified model ${model}; refusing to prompt.`);
     }
@@ -794,7 +1124,7 @@ class AcpPrimarySession {
       if (selectors(this.configOptions, "thought_level").length > 0) throw new AgyPrimaryRefusal("agy advertises a thought level for a combination verified without one; refusing an unverified level.");
     } else {
       let level = offered("thought_level", thought, "before");
-      if (level.currentValue !== thought) {
+      if (level.currentValue !== thought || needsFence) {
         await this.set(level.id, thought, signal);
         level = offered("thought_level", thought, "after-set");
         if (level.currentValue !== thought) throw new AgyPrimaryRefusal(`agy did not confirm the verified thought level ${thought}; refusing to prompt.`);
@@ -820,17 +1150,21 @@ class AcpPrimarySession {
     if (modelMoved || thoughtMoved) throw new AgyPrimaryRefusal("agy changed the confirmed model or thought level during the turn.");
   }
 
-  /**
-   * Send one prompt and stream its updates until agy stops. Every wait also wakes on abort. An abort, or an update the
-   * provider refuses, sends `session/cancel` and then waits at most `cancelGraceMs` for agy to stop; updates after the
-   * cancel are drained, not delivered. A silent or uncooperative agy ends the wait with `AgyPrimaryUnresponsive` and
-   * marks the session for reaping. Only one read is outstanding at a time, so no update is lost to an abandoned wait.
-   */
-  async prompt(prompt: ContentBlock[], signal: AbortSignal | undefined, onUpdate: (update: SessionUpdate) => void, onSent: () => void): Promise<string> {
+  /** All known local refusals must precede the durable dirty marker. */
+  checkReady(prompt: ContentBlock[], signal: AbortSignal | undefined) {
+    if (this.exited || signal?.aborted) throw new AgyPrimaryRefusal("agy is not ready; no prompt sent.");
+    if (this.session instanceof ResumeChannel) this.session.checkReady();
     if (!this.confirmed) throw new AgyPrimaryRefusal("model and thought level were not confirmed before the prompt.");
     if (!this.embeddedContext && prompt.some(block => block.type === "resource")) {
       throw new AgyPrimaryRefusal("agy did not advertise embedded context; prior Pi history was not sent.");
     }
+    return this.confirmed.model;
+  }
+
+  /** One pending read at a time. Abort or refused content triggers cancel and bounded drain, never replay. */
+  async prompt(prompt: ContentBlock[], signal: AbortSignal | undefined, onUpdate: (update: SessionUpdate) => void,
+    onSent: () => void, beforeSend: () => void): Promise<string> {
+    const confirmedModel = this.checkReady(prompt, signal);
     type Message = Awaited<ReturnType<ActiveSession["nextUpdate"]>>;
     type Wake = { kind: "message"; message: Message } | { kind: "failed"; error: unknown } | { kind: "abort" } | { kind: "grace" };
     const sessionId = this.session.sessionId;
@@ -847,18 +1181,23 @@ class AcpPrimarySession {
     let wakeOnAbort!: (wake: Wake) => void;
     const aborted = new Promise<Wake>((resolve) => { wakeOnAbort = resolve; });
     if (signal?.aborted) throw new AgyPrimaryRefusal("agy primary turn aborted before prompt delivery.");
+    // Final synchronous gate. No await between checking the channel, publishing dirty
+    // and calling the SDK. Once that call is attempted, a send fault stays ambiguous.
+    beforeSend();
     const permission = this.bridge?.permission;
     permission?.beginTurn(sessionId);
     const onAbort = (): void => { permission?.finishTurn(); wakeOnAbort({ kind: "abort" }); };
     signal?.addEventListener("abort", onAbort, { once: true });
-    this.acceptingUsage = !this.sampledModels.has(this.confirmed.model);
-    this.sampledModels.add(this.confirmed.model);
-    const promptResult = this.session.prompt(prompt);
-    onSent();
-    const failed = promptResult.then(() => new Promise<Wake>(() => {}), (error: unknown): Wake => ({ kind: "failed", error }));
+    this.samplingWindow = !this.sampledModels.has(confirmedModel);
+    this.acceptingUsage = true;
+    this.sampledModels.add(confirmedModel);
     let pending: Promise<Wake> | undefined;
     let refusal: unknown;
     try {
+      // The SDK's promise means a possible dispatch, not acknowledgement or proof of delivery.
+      const promptResult = this.session.prompt(prompt);
+      onSent();
+      const failed = promptResult.then(() => new Promise<Wake>(() => {}), (error: unknown): Wake => ({ kind: "failed", error }));
       for (;;) {
         pending ??= this.session.nextUpdate().then((message): Wake => ({ kind: "message", message }));
         // Before a cancel the wait also wakes on abort; after it, on the fixed grace deadline instead.
@@ -912,11 +1251,28 @@ class AcpPrimarySession {
     await Promise.all([draining, this.cleanup?.()]);
   }
 
-  async close(): Promise<void> {
-    if (!this.exited) {
-      await this.agent.request(methods.agent.session.close, { sessionId: this.session.sessionId }, { cancellationSignal: AbortSignal.timeout(2_000), stopWaitingOnCancel: true }).catch(() => undefined);
+  async close(lease?: HostAgySession): Promise<void> {
+    let acknowledged = false;
+    if (this.canClose && !this.exited) {
+      try {
+        await this.agent.request(methods.agent.session.close, { sessionId: this.session.sessionId },
+          { cancellationSignal: AbortSignal.timeout(lease ? 10_000 : 2_000), stopWaitingOnCancel: true });
+        acknowledged = true;
+      } catch { /* ordinary teardown must still run */ }
     }
+    // Require both an acknowledged close and an observed clean process exit before
+    // reopening a durable thread. Neither alone is a vendor durability receipt.
+    if (lease?.needsDetach && acknowledged && !this.exited) {
+      const exited = new Promise<void>(resolve => this.child.once("exit", () => resolve()));
+      this.child.stdin?.end();
+      await Promise.race([exited, new Promise<void>(resolve => setTimeout(resolve, 30_000).unref())]);
+    }
+    const cleanExit = acknowledged && this.exited && this.child.exitCode === 0;
     await this.terminate();
+    if (lease?.needsDetach) {
+      if (!cleanExit) throw new AgyPrimaryRefusal(`No clean native shutdown observed; inspect the prior turn and start ${lease.recovery}.`);
+      lease.detached(this.id);
+    }
   }
 
   private async set(configId: string, value: string, signal: AbortSignal | undefined): Promise<void> {

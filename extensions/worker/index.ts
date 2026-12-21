@@ -4,7 +4,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { Text, stripTerminalSequences, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { defineTool, getAgentDir, type AgentToolResult, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { assertWorkerAgySession, workerAgyLogin } from "./agy-primary-settings.js";
+import { assertWorkerAgySession, checkWorkerAgyMount, workerAgyAccount, workerAgyLogin } from "./agy-primary-settings.js";
 import { AGY_PRIMARY_PROVIDER, assertManagedAgyPrimaryRoute, offersAgyRoute } from "../_shared/agy-primary-route.js";
 import { isEnrolledAgyIntent } from "../_shared/agy-personal-contract.js";
 import { resolveExtensionModel, assertChildAgentRouteAllowed, parseModelThinkingPair } from "../_shared/model-spec.js";
@@ -78,6 +78,7 @@ type RunRuntime = {
   launchProjectCwd?: string; parentSessionId?: string;
   /** Role-bound Pi enrollment or work-only trial admission for this exact run. */
   personalAgy?: ManagedPersonalAgyAnyRunRuntime;
+  nativeAgy?: WorkerLaunchRecord["nativeAgy"];
 };
 type WorkerRuntime = { version: 2; inputs: RetainedInput[]; repositoryBaselines?: Array<{ path: string; resolvedCommit: string }>; cacheLineage?: WorkerCacheLineageRecord };
 type PendingRun = { workerId: string; runId: string; parentSessionFile: string; parentSessionId: string; runtime: RunRuntime };
@@ -610,6 +611,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     const codeRoot = overrides.codeRoot ?? (testLaunch ? input.context.cwd : path.join(homedir(), "Code"));
     const hostRoot = path.resolve(input.paths.supervisionDir);
     // Only trusted host code can select the private agy mode, and only for this exact planned run.
+    let nativeAgy: WorkerLaunchRecord["nativeAgy"];
     const primary = input.modelSelection.startsWith(`${AGY_PRIMARY_PROVIDER}/`);
     if (primary) assertManagedAgyPrimaryRoute(input.modelSelection, input.role);
     const identity = { workerId: input.workerId, runId, role: input.role };
@@ -621,8 +623,12 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
         snapshotDirectory: path.join(runInputDirectory(input.paths, runId), "agy-personal") });
     } else if (primary) {
       const agentDir = getAgentDir();
-      const source = workerAgyLogin(agentDir);
-      if (!source) throw new Error("Missing agy worker login. Run /agy:login in Pi.");
+      const account = workerAgyAccount(agentDir);
+      if (!account) throw new Error("Missing agy worker login. Run /agy:login in Pi.");
+      const { source } = account;
+      const identityHash = createHash("sha256").update(JSON.stringify([account.active, source.identitySha256,
+        input.workerId, input.role, input.modelSelection])).digest("hex");
+      nativeAgy = { identity: identityHash, initial: input.newWorker };
       personalAgy = admitEnrolledAgyRun({ ...identity, ...roots, agentDir, source });
     }
     managedAgyPrimaryWorkerRoute(input.modelSelection, input.role, personalAgy !== undefined);
@@ -642,6 +648,9 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
       if (!input.newWorker && (!prior || !isLiveRuntime(prior))) throw new Error("Cannot verify the retained agy account for this worker.");
       assertWorkerAgySession(input.context.sessionManager.getSessionId(), personalAgy.source.identitySha256,
         prior && isLiveRuntime(prior) ? prior.source.identitySha256 : undefined);
+      if (!input.newWorker && (!nativeAgy || previousRuntime?.nativeAgy?.identity !== nativeAgy.identity)) {
+        throw new Error("This worker lacks a matching durable agy binding. Inspect previous actions and start a new worker.");
+      }
     }
     if (previousRuntime?.releaseOrdinal !== undefined && sandbox.releaseOrdinal < previousRuntime.releaseOrdinal) throw new Error(`Worker runtime downgrade refused: release ${sandbox.releaseOrdinal} is older than retained release ${previousRuntime.releaseOrdinal}.`);
     const legacyRuntimeTransition = Boolean(previousRun && (!previousRuntime || previousRuntime.version !== 4));
@@ -657,7 +666,7 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
     const runRuntime: RunRuntime = { version: 4, prompt, runDir, resultFile: path.join(runDir, "result.json"), settledFile: path.join(runDir, "settled.json"), processFile: path.join(runDir, "host-process.json"), processNonce: nonce,
       sandbox, runtimeFingerprint, releaseOrdinal: sandbox.releaseOrdinal, ...(input.contextFile ? { contextFile: input.contextFile } : {}), inputs: input.workerRuntime.inputs,
       repositoryBefore: snapshotWorkerRepositories(input.paths.workspaceRoot), launchProjectCwd: path.resolve(input.context.cwd), parentSessionId: input.context.sessionManager.getSessionId(),
-      ...(input.pendingWorkSessionId ? { pendingWorkSessionId: input.pendingWorkSessionId } : {}), ...(interruptionWarnings.length ? { interruptionWarnings } : {}), ...(personalAgy ? { personalAgy } : {}) };
+      ...(input.pendingWorkSessionId ? { pendingWorkSessionId: input.pendingWorkSessionId } : {}), ...(interruptionWarnings.length ? { interruptionWarnings } : {}), ...(personalAgy ? { personalAgy } : {}), ...(nativeAgy ? { nativeAgy } : {}) };
     return { request, role: input.role, workerId: input.workerId, runId, jobId, paths: input.paths, taskIds: input.taskIds, modelSelection: input.modelSelection, ...(input.binding ? { binding: input.binding } : {}), workerRuntime: input.workerRuntime, runRuntime,
       newWorker: input.newWorker, ...(input.sessionStartLine === undefined ? {} : { sessionStartLine: input.sessionStartLine }), ...(input.expectedVersion === undefined ? {} : { expectedVersion: input.expectedVersion }), ...(input.reviewedRunId ? { reviewedRunId: input.reviewedRunId } : {}), ...(input.preparedId ? { preparedId: input.preparedId } : {}), ...(input.consumedPrepared ? { consumedPrepared: true } : {}), ...(input.operationRepositories ? { operationRepositories: input.operationRepositories } : {}) };
   }
@@ -765,6 +774,8 @@ export function registerWorkerExtension(api: ExtensionAPI, overrides: WorkerExte
         } else if (worker.role !== "work") throw new Error("Personal agy trial is only admitted for work runs.");
         assertManagedPersonalAgyRunBinding(item.runtime.sandbox, admitted);
       }
+      if (item.runtime.nativeAgy) record.nativeAgy = item.runtime.nativeAgy;
+      checkWorkerAgyMount(record.workerRoot, sessionId, record.nativeAgy);
       sandboxCreationStarted = true;
       item.runtime.sandbox = await launchSideEffect(item.workerId, item.runId, nonce, () => createSandbox(sbx(), item.runtime.sandbox));
       if (admitted) {

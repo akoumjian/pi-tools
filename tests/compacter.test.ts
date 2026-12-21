@@ -1,13 +1,31 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai";
-import {
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import compacterExtension, {
   buildCompacterTranscript,
   chunkTexts,
   classifyAnthropicFailure,
   createSummarizationBudget,
   parseCompacterCommandArgs
 } from "../extensions/compacter/index.js";
+
+test("/compacter explains agy context ownership even with a different summary model", async () => {
+  let run!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+  compacterExtension({
+    on() {},
+    registerCommand(_name: string, command: { handler: typeof run }) { run = command.handler; }
+  } as unknown as ExtensionAPI);
+  const notices: string[] = [];
+  const ctx = {
+    model: { provider: "agy", api: "agy-acp-primary" },
+    ui: { notify(message: string) { notices.push(message); } },
+    compact() { assert.fail("unexpected compaction"); }
+  } as unknown as ExtensionCommandContext;
+  await run("--model alt/other", ctx);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!, /agy manages its own context/);
+});
 
 test("parseCompacterCommandArgs treats empty args as manual compaction", () => {
   assert.deepEqual(parseCompacterCommandArgs(""), { action: "run" });

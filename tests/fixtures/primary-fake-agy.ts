@@ -4,8 +4,11 @@
  * model and thought level that were actually in force, so tests can prove the answer came from the confirmed config.
  * It has no network, credentials, or real model. A real agy 1.5.25 is NOT proven to advertise these thought levels.
  */
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import path from "node:path";
 import { once } from "node:events";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
@@ -16,18 +19,28 @@ type Scenario = {
   model?: Selector | null;
   thought?: Selector | null;
   duplicateThoughtSelector?: boolean;
+  useMcpProxy?: boolean;
+  reviewCount?: 24 | 600;
   setThoughtMovesModel?: string;
   thoughtChunk?: boolean;
   limitStop?: "max_tokens" | "max_turn_requests";
   usage?: Array<{ size: number; used: number; sessionId?: string }>;
+  compaction?: boolean;
+  laterUsage?: Array<{ size: number; used: number; sessionId?: string }>;
   staleUsage?: boolean;
   embeddedContext?: boolean;
   /** true: move the thought level mid-turn; "withdraw-thought-offer": keep it current but stop offering it. */
   driftDuringPrompt?: boolean | "withdraw-thought-offer";
   nativeToolCall?: boolean;
+  persist?: string;
+  lateChunk?: "immediate" | "delayed" | "same-write";
+  rejectFence?: boolean;
+  noClose?: boolean;
+  crashAt?: "dispatch" | "result" | "shutdown" | "partial-eof";
+  resume?: "replay" | "missing" | "unsupported" | "denied";
   /**
    * "silent-ignore-cancel": accept the prompt, send nothing more, ignore session/cancel.
-   * "silent-honor-cancel": send nothing until session/cancel, then stop with "cancelled".
+   * "silent-honor-cancel": after any configured violation, hold the prompt open until session/cancel, then stop with "cancelled".
    * "complete-after-cancel": wait for session/cancel, then send late text and end the turn normally anyway.
    */
   promptMode?: "normal" | "silent-ignore-cancel" | "silent-honor-cancel" | "complete-after-cancel";
@@ -47,6 +60,7 @@ let honorCancel: (() => void) | undefined;
 let buffer = "";
 let sessions = 0;
 let prompts = 0;
+let priorPageRequest: Json;
 const relay = JSON.parse(process.env.PRIMARY_FAKE_AGY_RELAY ?? "null") as { socketPath: string; token: string; name: string } | null;
 let mcp: ((method: string, params: Json) => Promise<Json>) | undefined;
 let rpc = 0;
@@ -54,11 +68,15 @@ const permissions = new Map<string, (result: Json) => void>();
 
 async function startRelay(): Promise<void> {
   if (!relay || mcp) return;
-  const socket = createConnection(relay.socketPath);
-  await once(socket, "connect");
-  socket.write(`${JSON.stringify({ auth: relay.token })}\n`);
+  const proxy = scenario.useMcpProxy ? spawn(process.execPath, [fileURLToPath(new URL("../../extensions/acp-agent/mcp-proxy.js", import.meta.url)),
+    "--socket", relay.socketPath, "--token", relay.token], { stdio: ["pipe", "pipe", "inherit"] }) : undefined;
+  const socket = proxy ? undefined : createConnection(relay.socketPath);
+  if (socket) {
+    await once(socket, "connect");
+    socket.write(`${JSON.stringify({ auth: relay.token })}\n`);
+  }
   const pending = new Map<number, (result: Json) => void>();
-  createInterface({ input: socket }).on("line", line => {
+  createInterface({ input: proxy?.stdout ?? socket! }).on("line", line => {
     const data = JSON.parse(line) as Json;
     pending.get(data.id)?.(data);
     pending.delete(data.id);
@@ -66,21 +84,25 @@ async function startRelay(): Promise<void> {
   mcp = (method, params) => new Promise(resolve => {
     const id = ++rpc;
     pending.set(id, resolve);
-    socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    (proxy?.stdin ?? socket!).write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
   });
   await mcp("initialize", { protocolVersion: "2024-11-05" });
   const { result } = await mcp("tools/list", {});
   log({ event: "catalog", names: result.tools.map((tool: { name: string }) => tool.name).sort() });
 }
 
-async function relayTool(sessionId: string, name: string, args: Json): Promise<Json> {
+async function requestPermission(sessionId: string, name: string, toolCallId?: string): Promise<Json> {
   const id = `permission-${++rpc}`;
   const approved = new Promise<Json>(resolve => permissions.set(id, resolve));
   send({ id, method: "session/request_permission", params: {
     sessionId, options: [{ optionId: "once", name: "Once", kind: "allow_once" }],
-    toolCall: { toolCallId: id, name: `mcp_${relay!.name}_${name}`, status: "pending" }
+    toolCall: { toolCallId: toolCallId ?? id, name: `mcp_${relay!.name}_${name}`, status: "pending" }
   } });
-  const reply = await approved;
+  return approved;
+}
+
+async function relayTool(sessionId: string, name: string, args: Json, toolCallId?: string): Promise<Json> {
+  const reply = await requestPermission(sessionId, name, toolCallId);
   if (reply?.outcome?.optionId !== "once") throw new Error("fixture routing was denied");
   const { result, error } = await mcp!("tools/call", { name, arguments: args });
   if (error) throw new Error(error.message);
@@ -104,13 +126,31 @@ function configOptions(): Json[] {
 
 async function handle(method: string, params: Json): Promise<Json> {
   if (method === "initialize" && scenario.initializeMode === "silent") return new Promise(() => {});
-  if (method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: false, promptCapabilities: { embeddedContext: scenario.embeddedContext ?? true }, mcpCapabilities: { http: false, sse: false } }, authMethods: [] };
+  if (method === "initialize") {
+    if (scenario.compaction && !params.clientCapabilities?.session?.compaction) throw new Error("Missing compaction capability");
+    const sessionCapabilities = {
+      ...(scenario.persist && scenario.resume !== "unsupported" ? { resume: {} } : {}),
+      ...(scenario.noClose ? {} : { close: {} })
+    };
+    return { protocolVersion: 1, agentCapabilities: { sessionCapabilities, loadSession: false,
+      promptCapabilities: { embeddedContext: scenario.embeddedContext ?? true }, mcpCapabilities: { http: false, sse: false } }, authMethods: [] };
+  }
+  if (method === "session/resume" && scenario.persist) {
+    if (params.cwd !== "/workspace" || params.mcpServers?.length !== 0 || params.sessionId !== "primary-session-1") throw new Error("bad resume request");
+    if (!existsSync(scenario.persist) || scenario.resume === "missing" || scenario.resume === "denied") {
+      throw Object.assign(new Error("restore failed"), { code: scenario.resume === "denied" ? -32001 : -32002 });
+    }
+    await startRelay();
+    if (scenario.resume === "replay") update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "UNEXPECTED_REPLAY" } });
+    return { configOptions: configOptions() };
+  }
   if (method === "session/new") {
     if (!Array.isArray(params.mcpServers) || params.mcpServers.length !== 0) throw new Error("primary text mode must not inject MCP servers");
     await startRelay();
     return { sessionId: `primary-session-${++sessions}`, configOptions: configOptions() };
   }
   if (method === "session/set_config_option") {
+    if (prompts && scenario.rejectFence) throw new Error("configuration barrier refused");
     if (scenario.staleUsage) update(params.sessionId, { sessionUpdate: "usage_update", size: 200000, used: 42 });
     if (scenario.model && params.configId === (scenario.model.id ?? "agy-model")) {
       if (scenario.model.confirm !== false) state.model = params.value;
@@ -127,7 +167,28 @@ async function handle(method: string, params: Json): Promise<Json> {
   if (method === "session/prompt") {
     const text = (params.prompt as Json[]).filter((block) => block.type === "text").map((block) => block.text).join("\n");
     log({ event: "prompt-config", model: state.model, thought: state.thought ?? null });
-    if (++prompts === 1) for (const { size, used, sessionId } of scenario.usage ?? []) {
+    if (scenario.persist) {
+      const meta = JSON.parse(readFileSync(path.resolve(scenario.persist, "../../session.json"), "utf8"));
+      if (meta.status !== "dirty" || meta.agySessionId !== params.sessionId) throw new Error("not dirty before dispatch");
+      if (text === "recall" && !sessions) {
+        update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: readFileSync(scenario.persist,"utf8") } });
+        return { stopReason: "end_turn" };
+      }
+      if (scenario.crashAt === "dispatch" || scenario.crashAt === "partial-eof") process.exit(87); // dispatched; no observed checkpoint
+      writeFileSync(scenario.persist, text.slice(0, 12), { mode: 0o600 });
+    }
+    if (scenario.compaction) {
+      const compactionId = "example";
+      const chunk = { sessionUpdate: "compaction_summary_chunk", compactionId };
+      const patch = { sessionUpdate: "compaction_update", compactionId };
+      update("foreign", { ...patch, status: "failed", error: "foreign error" });
+      update(params.sessionId, { ...chunk, content: { type: "text", text: "informational only" } });
+      update(params.sessionId, { ...patch, status: "in_progress", summary: [{ type: "text", text: "replacement" }], _meta: { secret: "private metadata" } });
+      update(params.sessionId, { ...chunk, content: { type: "text", text: " appended" } });
+      update(params.sessionId, { ...patch, status: "completed", error: null, _meta: null });
+    }
+    const snapshots = ++prompts === 1 ? scenario.usage : scenario.laterUsage;
+    for (const { size, used, sessionId } of snapshots ?? []) {
       update(sessionId ?? params.sessionId, { sessionUpdate: "usage_update", size, used });
     }
     if (scenario.limitStop && text === "empty limit") return { stopReason: scenario.limitStop };
@@ -135,8 +196,109 @@ async function handle(method: string, params: Json): Promise<Json> {
       update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial answer" } });
       return { stopReason: scenario.limitStop };
     }
-    if (relay && text === "test profile read") {
+    if (relay && text.startsWith("native worker test:")) {
+      const result = await relayTool(params.sessionId, "worker_result_submit", text.startsWith("native worker test: review ")
+        ? { outcome: "approve", summary: "Synthetic review", artifacts: ["review.md"] }
+        : { outcome: "completed", summary: "Synthetic result" });
+      if (result.isError) throw new Error("Worker result refused");
+      log({ event: "submitted" });
+      update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "submission acknowledged" } });
+      return { stopReason: "end_turn" };
+    }
+    if (relay && text === "review many fixtures") {
+      const count = scenario.reviewCount ?? 24;
+      for (let index = 0; index < count; index++) {
+        const read = await relayTool(params.sessionId, "read_fixture", { index });
+        if (read.isError || read.content[0]?.text !== `fixture ${index}`) throw new Error(`read ${index} failed: ${read.content[0]?.text}`);
+      }
+      const result = await relayTool(params.sessionId, "worker_result_submit", { outcome: "approve", summary: `Reviewed ${count} fixtures`, artifacts: ["review.md"] });
+      if (result.isError || result.content[0]?.text !== "accepted") throw new Error("review handoff failed");
+      update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "review submitted" } });
+      return { stopReason: "end_turn" };
+    }
+    if (relay && text === "reuse expired page") {
+      if (!priorPageRequest) throw new Error("No prior result cursor");
+      const result = await relayTool(params.sessionId, "read_many", priorPageRequest);
+      if (!result.isError || !result.content[0]?.text.includes("Invalid or expired Pi result continuation")) throw new Error("Old cursor not refused");
+      update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "EXPIRED_OK" } });
+      return { stopReason: "end_turn" };
+    }
+    if (relay && text.startsWith("test result pages")) {
+      let first: Json;
+      const cycle = text.endsWith("cycle");
+      if (cycle) {
+        first = await relayTool(params.sessionId, "page_source", {}, `source-${prompts}`);
+        if (prompts === 2) {
+          // Fresh JSON-RPC id, but a consumed first-prompt ACP id. The old cursor
+          // must also fail with a fresh grant while the NEW offer is active.
+          const replay = await requestPermission(params.sessionId, "page_source", "source-1");
+          if (replay?.outcome?.outcome !== "cancelled") throw new Error("Replayed permission accepted");
+          if (!priorPageRequest) throw new Error("Missing first-prompt cursor");
+          const old = await relayTool(params.sessionId, "read_many", priorPageRequest);
+          if (!old.isError || !old.content[0]?.text.includes("Invalid or expired Pi result continuation")) throw new Error("Old cursor not refused");
+          log({ event: "prior-id-and-cursor-refused" });
+        }
+      } else if (text.endsWith("shell")) {
+        const start = await relayTool(params.sessionId, "shell_start", { commands: [{ command: "cat fixture.txt", cwd: ".", shell: "/bin/bash", notifyOnExit: false }] });
+        const jobId = /job_id: (\S+)/.exec(start.content[0].text)?.[1];
+        if (!jobId) throw new Error("Missing shell job");
+        first = await relayTool(params.sessionId, "shell_read", { jobId, mode: "tail", stream: "stdout", maxChars: 120000 });
+      } else if (text.endsWith("read")) {
+        first = await relayTool(params.sessionId, "read_many", { files: [{ path: "fixture.txt" }] });
+      } else if (text.endsWith("search")) {
+        first = await relayTool(params.sessionId, "search_many", { searches: [{ kind: "content", pattern: "needle", path: "fixture.txt" }] });
+      } else {
+        first = await relayTool(params.sessionId, "search_many", { searches: [{ kind: "files" }] });
+      }
+      if (text.endsWith("inline")) {
+        if (Buffer.byteLength(JSON.stringify(first.content)) !== 65_536 || !/^X+$/.test(first.content[0].text)) throw new Error("Not inline");
+        update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "INLINE_OK" } });
+        return { stopReason: "end_turn" };
+      }
+      let result = first;
+      const parts: string[] = [];
+      let next = 0;
+      while (true) {
+        const bytes = Buffer.byteLength(JSON.stringify(result.content));
+        const [header, ...body] = result.content[0].text.split("\n");
+        const page = JSON.parse(header);
+        const fragment = body.join("\n");
+        if (bytes > 65_536 || page.byteStart !== next || page.byteEndExclusive !== next + Buffer.byteLength(fragment) ||
+          page.originalIsError !== first.isError || (parts.length > 0 && result.isError)) throw new Error("Bad result page");
+        next = page.byteEndExclusive;
+        parts.push(fragment);
+        if (!page.continueWith) {
+          if (next !== page.totalBytes) throw new Error("Missing result bytes");
+          break;
+        }
+        priorPageRequest ??= page.continueWith;
+        if (text.endsWith("cancel") && parts.length === 13) {
+          log({ event: "awaiting-page-cancel" });
+          return new Promise(resolve => { honorCancel = () => resolve({ stopReason: "cancelled" }); });
+        }
+        result = await relayTool(params.sessionId, "read_many", page.continueWith);
+        if (text.endsWith("veto") && result.isError && result.content[0]?.text.includes("denied")) {
+          update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "VETO_OK" } });
+          return { stopReason: "end_turn" };
+        }
+      }
+      const content = parts.join("");
+      log({ event: "reassembled", isError: first.isError, bytes: Buffer.byteLength(content), sha256: createHash("sha256").update(content).digest("hex"), pages: parts.length });
+      if (!cycle) {
+        const submit = await relayTool(params.sessionId, "worker_result_submit", { outcome: "completed" });
+        if (submit.isError || submit.content[0]?.text !== "typed fixture accepted") throw new Error("typed submission failed");
+      }
+      if (scenario.compaction) update(params.sessionId, { sessionUpdate: "compaction_update", compactionId: "after-pages", status: "completed" });
+      update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PAGED_OK" } });
+      return { stopReason: "end_turn" };
+    }
+    if (relay && (text === "test profile read" || text === "test two profile reads")) {
+      if (text === "test two profile reads") {
+        const first = await relayTool(params.sessionId, "read_many", { files: [{ path: "fixture.txt" }] });
+        if (first.isError || first.content[0]?.text !== "PROFILE_FIXTURE_CONTENT") throw new Error("first read failed");
+      }
       const result = await relayTool(params.sessionId, "read_many", { files: [{ path: "fixture.txt" }] });
+      if (scenario.crashAt === "result") process.exit(88); // tool result received; no final stop
       if (result.isError || !result.content.some((part: { text?: string }) => part.text?.includes("PROFILE_FIXTURE_CONTENT"))) {
         throw new Error("The existing Pi tool did not return the scratch fixture.");
       }
@@ -157,7 +319,6 @@ async function handle(method: string, params: Json): Promise<Json> {
     }
     if (scenario.nativeToolCall) update(params.sessionId, { sessionUpdate: "tool_call", toolCallId: "native-1", title: "agy native shell", kind: "execute", status: "pending" });
     if (scenario.promptMode === "silent-ignore-cancel") return new Promise(() => {});
-    if (scenario.promptMode === "silent-honor-cancel") return new Promise((resolve) => { honorCancel = () => resolve({ stopReason: "cancelled" }); });
     if (scenario.promptMode === "complete-after-cancel") {
       return new Promise((resolve) => {
         honorCancel = () => {
@@ -166,16 +327,23 @@ async function handle(method: string, params: Json): Promise<Json> {
         };
       });
     }
-    if (scenario.thoughtChunk) update(params.sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `thinking at ${state.thought ?? "none"}` } });
+    if (scenario.thoughtChunk && scenario.promptMode !== "silent-honor-cancel") update(params.sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `thinking at ${state.thought ?? "none"}` } });
     if (scenario.driftDuringPrompt && scenario.thought) {
       if (scenario.driftDuringPrompt === "withdraw-thought-offer") state.thoughtOptions = state.thoughtOptions.filter((value) => value !== state.thought);
       else state.thought = scenario.thought.options.find((value) => value !== state.thought) ?? state.thought;
       update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions() });
     }
+    if (scenario.promptMode === "silent-honor-cancel") {
+      return new Promise((resolve) => {
+        honorCancel = () => resolve({ stopReason: "cancelled" });
+        log({ event: "cancel-ready", params: { sessionId: params.sessionId } });
+      });
+    }
     update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `agy[${state.model}|${state.thought ?? "none"}] ` } });
     update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `echo: ${text}` } });
     return { stopReason: "end_turn" };
   }
+  if (method === "session/close" && scenario.crashAt === "shutdown") process.exit(89);
   if (method === "session/close") return {};
   throw Object.assign(new Error(`Method not found: ${method}`), { code: -32601 });
 }
@@ -203,9 +371,34 @@ process.stdin.on("data", (chunk: string) => {
       if (message.method === "session/cancel") honorCancel?.();
       continue;
     }
+    const receivedAt = Date.now();
     void handle(message.method, message.params ?? {}).then(
       (result) => {
+        if (scenario.crashAt === "partial-eof" && message.method === "session/new") {
+          const response = { jsonrpc: "2.0", id: message.id, result };
+          const stale = { jsonrpc: "2.0", method: "session/update", params: { sessionId: result.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "stale before prompt" } } } };
+          process.stdout.write(`${JSON.stringify(response)}\n${JSON.stringify(stale)}`);
+          return;
+        }
+        if (scenario.lateChunk === "same-write" && message.method === "session/prompt") {
+          const response = { jsonrpc: "2.0", id: message.id, result };
+          const trailing = { jsonrpc: "2.0", method: "session/update", params: { sessionId: message.params.sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " (late)" } } } };
+          process.stdout.write(`${JSON.stringify(response)}\n${JSON.stringify(trailing)}\n`);
+          return;
+        }
+        const traceStop = message.method === "session/prompt" &&
+          (scenario.promptMode === "silent-honor-cancel" || scenario.driftDuringPrompt || scenario.nativeToolCall);
+        // Let this synchronous send + log finish even if the parent immediately
+        // terminates the poisoned process on reading the terminal frame.
+        if (traceStop) process.once("SIGTERM", () => process.exit(0));
         send({ id: message.id, result });
+        if (traceStop) log({ event: "prompt-stop", params: { sessionId: message.params.sessionId, stopReason: result.stopReason, receivedAt } });
+        if (scenario.lateChunk && message.method === "session/prompt") {
+          const late = () => update(message.params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: " (late)" } });
+          if (scenario.lateChunk === "delayed") setTimeout(late, 30); else late();
+        }
         if (scenario.staleUsage && message.method === "session/prompt") {
           update(message.params.sessionId, { sessionUpdate: "usage_update", size: 300000, used: 42 });
         }
