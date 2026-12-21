@@ -13,6 +13,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Readable, Writable } from "node:stream";
 import { DEFAULT_MAX_MESSAGE_BYTES, PROTOCOL_VERSION, client, methods, ndJsonStream, type ContentBlock } from "@agentclientprotocol/sdk";
 import {
@@ -35,7 +36,7 @@ import type { AgentToolCallOutcome } from "@earendil-works/pi-agent-core";
 import { startPiMcpBridge, type PiMcpBridge } from "./index.js";
 import { MAX_PAGE_SOURCE_BYTES, MAX_RESULT_BYTES, ToolResultPages } from "../_shared/tool-result-pages.js";
 import { admissionTail, hashProjection, type HostAgySession } from "./primary-session.js";
-import { ResumeChannel } from "./primary-resume.js";
+import { PrimaryChannel } from "./primary-resume.js";
 import { AGY_COMPACTION_ENTRY, NativeCompactions } from "./primary-compaction.js";
 
 import { AGY_CONTEXT_NOTICE, AGY_PRIMARY_PROVIDER, AGY_PRIMARY_API as PRIMARY_API, isAgyPrimaryModel, isGeminiId, AGY_PRIMARY_LEVELS } from "../_shared/agy-primary-route.js";
@@ -234,8 +235,7 @@ export function registerAgyPrimaryModel(api: ExtensionAPI, options: AgyPrimaryOp
 
 type AcpApp = ReturnType<typeof client>;
 type AgentCx = Parameters<Parameters<AcpApp["connectWith"]>[1]>[0];
-type ActiveSession = Awaited<ReturnType<ReturnType<AgentCx["buildSession"]>["start"]>>;
-type SessionUpdate = Extract<Awaited<ReturnType<ActiveSession["nextUpdate"]>>, { kind: "session_update" }>["update"];
+type SessionUpdate = Extract<Awaited<ReturnType<PrimaryChannel["nextUpdate"]>>, { kind: "session_update" }>["update"];
 type Selector = { id: string; currentValue: unknown; values: string[] };
 type TurnState = { compactions?: NativeCompactions; lease?: HostAgySession; pendingSync?: boolean; nativeId?: string; history: string[]; busy: boolean; occupancy?: Occupancy & { modelId: string }; poisoned?: string; session?: Promise<AcpPrimarySession>; active?: PrimaryTurn; catalog?: string; systemPrompt?: string };
 
@@ -957,9 +957,89 @@ function primaryWire(stdin: Writable, stdout: Readable) {
   return stream;
 }
 
+/** SDK v1 strips extension fields on notifications but returns raw replies. Bind
+ * the same ordered authority fields on both sides. Required display names must
+ * be strings, but their contents, descriptions and opaque metadata are not authority.
+ * Do not use selectors() here: it flattens groups and skips invalid entries. */
+function configAuthority(options: unknown): unknown[] | undefined {
+  if (!Array.isArray(options)) return;
+  const result: unknown[] = [];
+  for (const option of options) {
+    if (!isRecord(option) || typeof option.id !== "string" || typeof option.name !== "string" ||
+        (option.category != null && typeof option.category !== "string")) return;
+    const { id, type, category, currentValue } = option;
+    if (type === "boolean" && typeof currentValue === "boolean") {
+      result.push({ id, type, category, currentValue });
+      continue;
+    }
+    if (type !== "select" || typeof currentValue !== "string" || !Array.isArray(option.options)) return;
+    const choices: unknown[] = [];
+    let grouped: boolean | undefined;
+    for (const entry of option.options) {
+      if (!isRecord(entry) || typeof entry.name !== "string") return;
+      const group = "group" in entry || "options" in entry;
+      if (grouped !== undefined && grouped !== group) return;
+      grouped = group;
+      if (!group) {
+        if (typeof entry.value !== "string") return;
+        choices.push(entry.value);
+        continue;
+      }
+      if (typeof entry.group !== "string" || !Array.isArray(entry.options) || "value" in entry) return;
+      const values: string[] = [];
+      for (const item of entry.options) {
+        if (!isRecord(item) || typeof item.name !== "string" || typeof item.value !== "string") return;
+        values.push(item.value);
+      }
+      choices.push({ group: entry.group, values });
+    }
+    result.push({ id, type, category, currentValue, choices });
+  }
+  return result;
+}
+
+/** One in-flight resume or setter, never a queue. A provisional SDK-typed projection
+ * is only a constraint on the later response, not a source of configuration. */
+class ConfigBoundary {
+  private vetoed = false;
+  entries?: number;
+  private provisional?: unknown[];
+
+  constructor(private readonly recovery: string) {}
+
+  get invalid() { return this.vetoed; }
+
+  veto() {
+    this.vetoed = true;
+    this.provisional = undefined;
+  }
+
+  observe(options: unknown[], proposed: boolean) {
+    if (this.invalid || (!proposed && !this.provisional)) return;
+    const observed = configAuthority(options);
+    if (!observed || (this.provisional && !isDeepStrictEqual(this.provisional, observed))) this.veto();
+    else this.provisional = observed;
+  }
+
+  reply(options: unknown) {
+    if (this.provisional && !isDeepStrictEqual(this.provisional, configAuthority(options))) this.veto();
+    this.check();
+    this.provisional = undefined;
+  }
+
+  check() {
+    if (this.invalid || this.entries !== undefined) {
+      this.veto();
+      throw new AgyPrimaryRefusal(`unexpected agy selector update before prompt; no prompt sent. Check prior effects and start ${this.recovery}.`);
+    }
+  }
+}
+
 class AcpPrimarySession {
   private configOptions: unknown;
   private confirmed: { model: string; thought: string | undefined } | undefined;
+  private configDuringConfirm = false;
+  private setting?: { category: "model" | "thought_level"; id: string; value: string };
   private exited = false;
   // Usage notifications have no prompt ID. Keep durable size sampling limited to the
   // first confirmed prompt per model, even though each turn can update the display.
@@ -973,7 +1053,8 @@ class AcpPrimarySession {
   private constructor(
     private readonly child: ChildProcess,
     private readonly agent: AgentCx,
-    private readonly session: ActiveSession | ResumeChannel,
+    private readonly session: PrimaryChannel,
+    private readonly config: ConfigBoundary,
     private readonly release: () => void,
     private readonly cancelGraceMs: number,
     readonly embeddedContext: boolean,
@@ -1007,27 +1088,53 @@ class AcpPrimarySession {
     // transform is NOT a wire-arrival timestamp or an identifier for content.
     // Only one client request can be outstanding here; its reply ends the prompt window.
     let owner: AcpPrimarySession | undefined;
+    let channel: PrimaryChannel | undefined;
+    const config = new ConfigBoundary(lease?.recovery ?? "a separate Pi session");
     stream.readable = stream.readable.pipeThrough(new TransformStream({
       transform(message, controller) {
         if (!("method" in message)) {
           if (owner) owner.acceptingUsage = false;
-        } else if (message.method === "session/update" && !("id" in message) && isRecord(message.params) &&
-            isRecord(message.params.update) && message.params.update.sessionUpdate === "usage_update") {
-          const { size, used } = message.params.update;
-          if (!owner?.acceptingUsage || message.params.sessionId !== owner.session.sessionId ||
-              !validWindow(size) || !Number.isSafeInteger(used) || used < 0 || used > size) return;
+        } else if (message.method === "session/update" && !("id" in message) && isRecord(message.params) && isRecord(message.params.update)) {
+          if (message.params.update.sessionUpdate === "usage_update") {
+            const { size, used } = message.params.update;
+            if (!owner?.acceptingUsage || message.params.sessionId !== owner.session.sessionId ||
+                !validWindow(size) || !Number.isSafeInteger(used) || used < 0 || used > size) return;
+          }
+          if (message.params.update.sessionUpdate === "config_option_update" && channel && message.params.sessionId === channel.sessionId) {
+            if (owner && !owner.confirmed) owner.configDuringConfirm = true; // Diagnostic only.
+            // A dropped entry must not make an ambiguous snapshot look like an exact echo.
+            // No raw payload is saved; this count can only disqualify a notification.
+            const options = message.params.update.configOptions;
+            // The SDK can also skip malformed children *inside* a group. Reject
+            // malformed pre-reply shapes even if the top-level count survives.
+            if (config.entries !== undefined || ((!owner || owner.setting) && !configAuthority(options))) config.veto();
+            config.entries = Array.isArray(options) ? options.length : -1;
+          }
         }
         controller.enqueue(message);
       }
-    }));
+    }, undefined, { highWaterMark: 0 })); // No read-ahead between the frame count and SDK dispatch.
     const app = client({ name: "pi-agy-primary" });
-    let restored: ResumeChannel | undefined;
-    // Observe the SDK's typed notification exactly once on new and resumed channels.
-    // The normal update queues remain responsible for prompt output, not compaction.
-    let thread = resumeId;
-    if (resumeId || compactions) app.onNotification(methods.client.session.update, ({ params }) => {
-      if (params.sessionId === thread) compactions?.observe(params);
-      restored?.notify(params);
+    // SDK 2.12 dispatches one message per task, in order. This handler must stay
+    // synchronous: an earlier notification takes effect before a setter resolves,
+    // and its await continuation runs before a later notification is dispatched.
+    app.onNotification(methods.client.session.update, ({ params }) => {
+      if (!channel || params.sessionId !== channel.sessionId) return;
+      if (params.update.sessionUpdate === "config_option_update") {
+        const options = params.update.configOptions;
+        if (config.entries !== options.length || new Set(options.map(option => option.id)).size !== options.length) config.veto();
+        config.entries = undefined;
+        if (!channel.inPrompt) {
+          // Only resume has a known session ID before the open reply. Leave all
+          // content/history notifications on the channel's replay refusal path.
+          if (!validIdleSelectors(options)) config.veto();
+          else if (!owner) config.observe(options, true);
+          else owner.observeIdleConfig(options);
+          return;
+        }
+      }
+      channel.notify(params);
+      compactions?.observe(params);
     });
     // A permission response only allows reaching Pi's private bridge, never execution of the arguments.
     app.onRequest(methods.client.session.requestPermission, async ({ params }) => bridge?.permission?.acknowledge(params) ?? { outcome: { outcome: "cancelled" as const } });
@@ -1049,18 +1156,19 @@ class AcpPrimarySession {
             if (!initialized.agentCapabilities?.sessionCapabilities?.resume) {
               throw new AgyPrimaryRefusal(`Native agy resume is unavailable. Check prior effects and use ${lease?.recovery ?? "a separate Pi session"}; no prompt sent.`);
             }
-            restored = new ResumeChannel(resumeId);
-            await restored.attach(agent, cwd, startup, lease?.recovery);
+            channel = new PrimaryChannel(resumeId);
+            await channel.attach(agent, cwd, startup, lease?.recovery);
+            config.reply(channel.newSessionResponse.configOptions);
+          } else {
+            channel = await PrimaryChannel.create(agent, cwd, startup);
           }
-          const session = restored ?? await agent.buildSession({ cwd, mcpServers: [] }).start({ cancellationSignal: startup, stopWaitingOnCancel: true });
-          thread = session.sessionId;
+          owner = new AcpPrimarySession(child, agent, channel, config, release, cancelGraceMs,
+            initialized.agentCapabilities?.promptCapabilities?.embeddedContext === true, canClose, bridge, launch.cleanup);
           if (bridge) await bridge.waitForDiscovery(names, startup);
           child.off("exit", exitBeforeReady);
-          owner = new AcpPrimarySession(child, agent, session, release, cancelGraceMs,
-            initialized.agentCapabilities?.promptCapabilities?.embeddedContext === true, canClose, bridge, launch.cleanup);
           resolve(owner);
           await held;
-          session.dispose();
+          channel.dispose();
         }).catch((error: unknown) => reject(error instanceof AgyPrimaryRefusal ? error : new AgyPrimaryRefusal(`agy ACP startup failed: ${error instanceof Error ? error.message : String(error)}`)));
       });
     } catch (error) {
@@ -1078,7 +1186,7 @@ class AcpPrimarySession {
       const model = selector(this.configOptions, "model");
       if (!model.values.includes(id)) throw new AgyPrimaryRefusal("model catalog changed during discovery");
       // Thought levels belong to the selected model, not to the account as a whole.
-      if (model.currentValue !== id) await this.set(model.id, id, signal);
+      if (model.currentValue !== id) await this.set("model", model.id, id, signal);
       const active = selector(this.configOptions, "model");
       if (active.currentValue !== id || !active.values.includes(id)) throw new AgyPrimaryRefusal("unconfirmed discovery model");
       const thought = selectors(this.configOptions, "thought_level");
@@ -1094,7 +1202,9 @@ class AcpPrimarySession {
   /** Require exact offer membership before changing each selector and recheck the final pair. */
   async confirm(model: string, thought: string | undefined, signal: AbortSignal | undefined, reusedHostChannel: boolean): Promise<void> {
     if (this.exited) throw new AgyPrimaryRefusal("agy is no longer running.");
+    this.config.check();
     this.confirmed = undefined;
+    this.configDuringConfirm = false;
     // The agent can finish its last write in a separate OS read, after Pi has already
     // prepared another turn. Re-confirm an unchanged selector on a reused channel too:
     // the config response is ordered after those earlier bytes, unlike a timer or a
@@ -1115,7 +1225,7 @@ class AcpPrimarySession {
       offered("thought_level", thought, "before");
     }
     if (current.currentValue !== model || (needsFence && thought === undefined)) {
-      await this.set(current.id, model, signal);
+      await this.set("model", current.id, model, signal);
       needsFence = false;
       current = offered("model", model, "after-set");
       if (current.currentValue !== model) throw new AgyPrimaryRefusal(`agy did not confirm the verified model ${model}; refusing to prompt.`);
@@ -1125,7 +1235,7 @@ class AcpPrimarySession {
     } else {
       let level = offered("thought_level", thought, "before");
       if (level.currentValue !== thought || needsFence) {
-        await this.set(level.id, thought, signal);
+        await this.set("thought_level", level.id, thought, signal);
         level = offered("thought_level", thought, "after-set");
         if (level.currentValue !== thought) throw new AgyPrimaryRefusal(`agy did not confirm the verified thought level ${thought}; refusing to prompt.`);
       }
@@ -1138,22 +1248,40 @@ class AcpPrimarySession {
 
   /** A mid-turn config change that moves the confirmed model or thought level invalidates the turn. */
   applyConfigUpdate(options: unknown): void {
+    const previous = this.configOptions;
     this.configOptions = options;
     const confirmed = this.confirmed;
     if (!confirmed) throw new AgyPrimaryRefusal("agy changed its configuration before it was confirmed.");
-    const model = selectors(options, "model");
-    const thought = selectors(options, "thought_level");
-    const modelMoved = model.length !== 1 || model[0]!.currentValue !== confirmed.model || !model[0]!.values.includes(confirmed.model);
-    const thoughtMoved = confirmed.thought === undefined
-      ? thought.length > 0
-      : thought.length !== 1 || thought[0]!.currentValue !== confirmed.thought || !thought[0]!.values.includes(confirmed.thought);
-    if (modelMoved || thoughtMoved) throw new AgyPrimaryRefusal("agy changed the confirmed model or thought level during the turn.");
+    // ACP updates are full snapshots. Use prior IDs only to diagnose absent categories,
+    // never to fill in missing selectors. Only fixed labels may enter the transcript.
+    function status(category: "model" | "thought_level", expected: string | undefined) {
+      const found = selectors(options, category);
+      if (expected === undefined) return found.length ? "unexpected" : "match";
+      if (!found.length) {
+        const id = selectors(previous, category)[0]?.id;
+        return id !== undefined && Array.isArray(options) && options.some(option => isRecord(option) &&
+          option.type === "select" && option.id === id && option.category == null) ? "prior-id-uncategorized" : "missing";
+      }
+      if (found.length !== 1) return "multiple";
+      const offered = found[0]!.values.includes(expected);
+      if (found[0]!.currentValue !== expected) return offered ? "current-mismatch" : "current-mismatch+not-offered";
+      return offered ? "match" : "not-offered";
+    }
+    const model = status("model", confirmed.model);
+    const thought = status("thought_level", confirmed.thought);
+    if (model !== "match" || thought !== "match") {
+      // These are SDK-decoded selectors: notification validation may have discarded raw entries.
+      const channel = this.session.kind;
+      throw new AgyPrimaryRefusal("agy changed the confirmed model or thought level during the turn. " +
+        `model=${model}; thought_level=${thought}; channel=${channel}; config-seen-during-confirm=${this.configDuringConfirm ? "yes" : "no"}.`);
+    }
   }
 
   /** All known local refusals must precede the durable dirty marker. */
   checkReady(prompt: ContentBlock[], signal: AbortSignal | undefined) {
     if (this.exited || signal?.aborted) throw new AgyPrimaryRefusal("agy is not ready; no prompt sent.");
-    if (this.session instanceof ResumeChannel) this.session.checkReady();
+    this.session.checkReady();
+    this.config.check();
     if (!this.confirmed) throw new AgyPrimaryRefusal("model and thought level were not confirmed before the prompt.");
     if (!this.embeddedContext && prompt.some(block => block.type === "resource")) {
       throw new AgyPrimaryRefusal("agy did not advertise embedded context; prior Pi history was not sent.");
@@ -1165,7 +1293,7 @@ class AcpPrimarySession {
   async prompt(prompt: ContentBlock[], signal: AbortSignal | undefined, onUpdate: (update: SessionUpdate) => void,
     onSent: () => void, beforeSend: () => void): Promise<string> {
     const confirmedModel = this.checkReady(prompt, signal);
-    type Message = Awaited<ReturnType<ActiveSession["nextUpdate"]>>;
+    type Message = Awaited<ReturnType<PrimaryChannel["nextUpdate"]>>;
     type Wake = { kind: "message"; message: Message } | { kind: "failed"; error: unknown } | { kind: "abort" } | { kind: "grace" };
     const sessionId = this.session.sessionId;
     let cancelSent = false;
@@ -1213,12 +1341,15 @@ class AcpPrimarySession {
         const message = wake.message;
         if (message.kind === "stop") {
           if (refusal !== undefined) throw refusal;
+          if (this.config.invalid || this.config.entries !== undefined) throw new AgyPrimaryRefusal("invalid agy configuration notification during the turn.");
           // After a cancel, later updates were drained: whatever agy reports, Pi did not get the whole turn.
           return cancelSent ? "cancelled" : message.stopReason;
         }
         if (refusal !== undefined || cancelSent) continue;
-        try { onUpdate(message.update); }
-        catch (error) {
+        try {
+          onUpdate(message.update);
+          if (this.config.invalid) throw new AgyPrimaryRefusal("invalid agy configuration notification during the turn.");
+        } catch (error) {
           // A refused turn is cancelled in agy and drained until agy reports that it stopped (bounded).
           refusal = error;
           startCancel();
@@ -1275,12 +1406,55 @@ class AcpPrimarySession {
     }
   }
 
-  private async set(configId: string, value: string, signal: AbortSignal | undefined): Promise<void> {
-    const response = await this.agent.request(methods.agent.session.setConfigOption, { sessionId: this.session.sessionId, configId, value }, { ...(signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : {}) });
-    const options = (response as { configOptions?: unknown }).configOptions;
-    if (!Array.isArray(options)) throw new AgyPrimaryRefusal(`agy returned no configuration after setting ${configId}.`);
-    this.configOptions = options;
+  // Only an actual, requested model change can replace the whole thought
+  // selector. validIdleSelectors already checked the new selector if present;
+  // its presence, ID and choices must still agree with the authoritative reply.
+  private observeIdleConfig(options: unknown[]) {
+    let proposed = false;
+    for (const category of ["model", "thought_level"] as const) {
+      if (category === "thought_level" && proposed) break; // model changed above
+      const before = selectors(this.configOptions, category);
+      const seen = selectors(options, category);
+      if (category === "thought_level" && !before.length && !seen.length) continue;
+      const old = before[0], next = seen[0];
+      if (before.length !== 1 || !old || !next || old.id !== next.id) {
+        this.config.veto();
+        return;
+      }
+      if (next.values.length !== old.values.length || next.values.some((value, i) => value !== old.values[i])) this.config.veto();
+      if (next.currentValue !== old.currentValue) {
+        if (this.setting?.category !== category || this.setting.id !== next.id || this.setting.value !== next.currentValue) this.config.veto();
+        else proposed = true;
+      }
+    }
+    this.config.observe(options, proposed);
   }
+
+  private async set(category: "model" | "thought_level", configId: string, value: string, signal: AbortSignal | undefined): Promise<void> {
+    this.config.check();
+    this.setting = { category, id: configId, value };
+    try {
+      const response = await this.agent.request(methods.agent.session.setConfigOption, { sessionId: this.session.sessionId, configId, value }, { ...(signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : {}) });
+      const options = (response as { configOptions?: unknown })?.configOptions;
+      this.config.reply(options);
+      if (!Array.isArray(options)) throw new AgyPrimaryRefusal(`agy returned no configuration after setting ${configId}.`);
+      this.configOptions = options;
+    } catch (error) {
+      this.config.veto(); // Never trust the pre-request snapshot after a failed setter.
+      throw error;
+    } finally { this.setting = undefined; }
+  }
+}
+
+function validIdleSelectors(options: unknown[]) {
+  for (const category of ["model", "thought_level"] as const) {
+    const tagged = options.filter(option => isRecord(option) && option.category === category);
+    if (category === "thought_level" && !tagged.length) continue;
+    const selected = selectors(tagged, category)[0];
+    if (tagged.length !== 1 || !selected || typeof selected.currentValue !== "string" ||
+        !selected.values.includes(selected.currentValue) || new Set(selected.values).size !== selected.values.length) return false;
+  }
+  return true;
 }
 
 function selectors(options: unknown, category: "model" | "thought_level"): Selector[] {

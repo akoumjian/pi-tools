@@ -1,7 +1,8 @@
 import { methods, type ActiveSessionMessage, type ClientContext, type ContentBlock, type ResumeSessionResponse, type SessionNotification } from "@agentclientprotocol/sdk";
 
-/** SDK 2.12 buildSession().start() always creates a NEW session. Route the restored ID explicitly. */
-export class ResumeChannel {
+/** One typed notification path for both ACP channels. Do not also attach the SDK's
+ * ActiveSession queue: that would replay setter-time updates into the next prompt. */
+export class PrimaryChannel {
   private readonly pending: ActiveSessionMessage[] = [];
   private waiting?: (event: ActiveSessionMessage) => void;
   private prompting = false;
@@ -9,7 +10,19 @@ export class ResumeChannel {
   private agent?: ClientContext;
   newSessionResponse!: ResumeSessionResponse;
 
-  constructor(readonly sessionId: string) {}
+  constructor(readonly sessionId: string, readonly kind: "new" | "resumed" = "resumed") {}
+
+  static async create(agent: ClientContext, cwd: string, signal: AbortSignal) {
+    const response = await agent.request(methods.agent.session.new, { cwd, mcpServers: [] },
+      { cancellationSignal: signal, stopWaitingOnCancel: true });
+    if (!response || typeof response.sessionId !== "string" || !response.sessionId) throw new Error("Invalid agy session identity; no prompt sent.");
+    const channel = new PrimaryChannel(response.sessionId, "new");
+    channel.newSessionResponse = response;
+    channel.agent = agent;
+    return channel;
+  }
+
+  get inPrompt() { return this.prompting; }
 
   async attach(agent: ClientContext, cwd: string, signal: AbortSignal, recovery = "a separate Pi session") {
     try {
@@ -30,14 +43,16 @@ export class ResumeChannel {
     const update = notification.update;
     if (!this.prompting) {
       // session/resume, unlike session/load, MUST NOT replay historical content.
-      if (!this.agent && ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(update.sessionUpdate)) this.invalid = true;
+      // Config (including a pre-reply announcement) must have gone through
+      // the synchronous boundary guard. Refuse if it reaches this replay path.
+      if (!this.agent && ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "config_option_update"].includes(update.sessionUpdate)) this.invalid = true;
       return;
     }
     this.push({ kind: "session_update", notification, update });
   }
 
   checkReady() {
-    if (this.invalid || !this.agent || this.prompting) throw new Error("Invalid agy resume channel; no prompt sent.");
+    if (this.invalid || !this.agent || this.prompting) throw new Error("Invalid agy session channel; no prompt sent.");
     return this.agent;
   }
 

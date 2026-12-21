@@ -31,6 +31,11 @@ type Scenario = {
   embeddedContext?: boolean;
   /** true: move the thought level mid-turn; "withdraw-thought-offer": keep it current but stop offering it. */
   driftDuringPrompt?: boolean | "withdraw-thought-offer";
+  configBeforeSet?: boolean | "missing" | "duplicate" | "dropped" | "withdraw" | "drift" | "target" | "error" | "burst" | "reorder" | "change-id" | "appear";
+  announce?: { phase: "model" | "resume"; fault?: string };
+  configAfterReply?: "set" | "start" | "split" | "stop";
+  promptConfig?: Json[] | "echo";
+  omitOptionNames?: boolean;
   nativeToolCall?: boolean;
   persist?: string;
   lateChunk?: "immediate" | "delayed" | "same-write";
@@ -49,6 +54,8 @@ type Scenario = {
   /** Replace an offered list after a set (the current value stays as set). */
   modelOfferAfterModelSet?: string[];
   levelsByModel?: Record<string, string[]>;
+  plainModels?: string[];
+  thoughtIds?: Record<string, string>;
   thoughtOfferAfterThoughtSet?: string[];
   modelOfferAfterThoughtSet?: string[];
 };
@@ -58,6 +65,7 @@ const logPath = process.env.PRIMARY_FAKE_AGY_LOG ?? "";
 const state = { model: scenario.model?.current, thought: scenario.thought?.current, modelOptions: scenario.model?.options ?? [], thoughtOptions: scenario.thought?.options ?? [] };
 let honorCancel: (() => void) | undefined;
 let buffer = "";
+let configSuffix = "";
 let sessions = 0;
 let prompts = 0;
 let priorPageRequest: Json;
@@ -113,15 +121,83 @@ function log(entry: Json): void { if (logPath) appendFileSync(logPath, `${JSON.s
 function send(message: Json): void { process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`); }
 function update(sessionId: string, value: Json): void { send({ method: "session/update", params: { sessionId, update: value } }); }
 
+function thoughtId(): string | undefined {
+  if (!scenario.thought || scenario.plainModels?.includes(state.model ?? "")) return;
+  return scenario.thoughtIds?.[state.model ?? ""] ?? scenario.thought.id ?? "agy-thinking";
+}
+
 function configOptions(): Json[] {
   const options: Json[] = [];
-  if (scenario.model) options.push({ id: scenario.model.id ?? "agy-model", name: "Model", category: "model", type: "select", currentValue: state.model, options: state.modelOptions.map((value) => ({ value, name: value })) });
-  if (scenario.thought) {
-    const thought = { id: scenario.thought.id ?? "agy-thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: state.thought, options: state.thoughtOptions.map((value) => ({ value, name: value })) };
+  const option = (value: string) => scenario.omitOptionNames ? { value } : { value, name: value };
+  if (scenario.model) options.push({ id: scenario.model.id ?? "agy-model", name: "Model", category: "model", type: "select", currentValue: state.model, options: state.modelOptions.map(option) });
+  const id = thoughtId();
+  if (id !== undefined) {
+    const thought = { id, name: "Thinking", category: "thought_level", type: "select", currentValue: state.thought, options: state.thoughtOptions.map(option) };
     options.push(thought);
     if (scenario.duplicateThoughtSelector) options.push({ ...thought, id: "agy-thinking-2" });
   }
   return options;
+}
+
+// A typed proposal precedes its own reply. Mutate them independently so a
+// rejected or contradictory reply cannot be mistaken for a successful setter.
+function announce(sessionId: string, fault?: string): Json {
+  const notice = configOptions(), reply = configOptions();
+  const [model, thought] = notice;
+  if (fault === "extensions" || fault?.startsWith("group-")) {
+    for (const options of [notice, reply]) {
+      const first = options[0];
+      first.readOnly = false;
+      first.options = [{ group: "models", name: "Models", icon: "star", options: first.options.map((item: Json) => ({ ...item, icon: "dot" })) }];
+      options.push({ id: "toggle", type: "boolean", name: "Toggle", category: "_custom", currentValue: false });
+    }
+    if (fault === "extensions") {
+      update(sessionId, { sessionUpdate: "config_option_update", configOptions: notice });
+      model.name = "presentation only";
+      model._meta = { source: "diagnostic" };
+      model.description = null;
+      model.options[0].name = "Another group label";
+      model.options[0].options[0].name = "Another item label";
+    }
+    if (fault === "group-loss") model.options[0].options.push({ value: "invalid" });
+    if (fault === "group-name") delete reply[0].options[0].name;
+    if (fault === "group-change") reply[0].options[0].group = "other";
+    if (fault === "group-flat") reply[0].options = reply[0].options[0].options;
+    if (fault === "group-toggle") reply.at(-1).currentValue = true;
+  }
+  if (fault === "item-extension") {
+    for (const options of [notice, reply]) options[0].options[0].icon = "dot";
+  }
+  if (fault === "option-name") delete reply[0].name;
+  if (fault === "item-name") delete reply[0].options[0].name;
+  if (fault === "extra-choice") reply[0].options.push({ name: "invalid" });
+  if (fault === "reply-id") reply[1].id = "another-id";
+  if (fault === "reply-order") reply.reverse();
+  if (fault === "reply-category") reply[1].category = "mode";
+  if (fault === "reply-values") reply[1].options.reverse();
+  if (fault === "veto-then-valid") update(sessionId, { sessionUpdate: "config_option_update", configOptions: [...notice, {}] });
+  if (fault === "two-step") update(sessionId, { sessionUpdate: "config_option_update", configOptions: [model,
+    { ...thought, options: thought.options.filter((item: Json) => item.value === thought.currentValue) }] });
+  if (fault === "missing") notice.pop();
+  if (fault === "duplicate") notice.push({ ...thought, id: "extra" });
+  if (fault === "dropped") notice.push({ ...thought, name: null });
+  if (fault === "invalid") thought.currentValue = "not-offered";
+  if (fault === "withdraw-model") model.options = model.options.filter((item: Json) => item.value !== model.currentValue);
+  if (fault === "other-model") model.currentValue = model.options[2].value; // offered but not requested
+  if (fault === "withdraw-thought") {
+    for (const options of [notice, reply]) options[1].options = options[1].options.filter((item: Json) => item.value !== "low");
+  }
+  if (fault === "foreign") update("foreign", { sessionUpdate: "config_option_update", configOptions: [{}] });
+  else update(sessionId, { sessionUpdate: "config_option_update", configOptions: notice });
+  if (fault === "replay") update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "UNEXPECTED_REPLAY" } });
+  if (fault === "contradict" || fault === "conflict") {
+    const changed = configOptions();
+    changed[1].currentValue = state.thoughtOptions.find(value => value !== state.thought);
+    if (fault === "contradict") return { configOptions: changed };
+    update(sessionId, { sessionUpdate: "config_option_update", configOptions: changed });
+  }
+  if (fault === "rejected") throw new Error("configuration not acknowledged");
+  return fault === "absent" ? {} : { configOptions: reply };
 }
 
 async function handle(method: string, params: Json): Promise<Json> {
@@ -142,6 +218,7 @@ async function handle(method: string, params: Json): Promise<Json> {
     }
     await startRelay();
     if (scenario.resume === "replay") update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "UNEXPECTED_REPLAY" } });
+    if (scenario.announce?.phase === "resume") return announce(params.sessionId, scenario.announce.fault);
     return { configOptions: configOptions() };
   }
   if (method === "session/new") {
@@ -151,12 +228,36 @@ async function handle(method: string, params: Json): Promise<Json> {
   }
   if (method === "session/set_config_option") {
     if (prompts && scenario.rejectFence) throw new Error("configuration barrier refused");
+    if (scenario.configBeforeSet) {
+      const options = configOptions();
+      const level = options.find(item => item.category === "thought_level");
+      switch (scenario.configBeforeSet) {
+        case "missing": options.pop(); break;
+        case "change-id": level.id = "unexpected"; break;
+        case "appear": options.push({ id: "unexpected", category: "thought_level", name: "Thinking", type: "select",
+          currentValue: "low", options: [{ value: "low", name: "low" }] }); break;
+        case "duplicate": options.push({ ...level, id: "duplicate" }); break;
+        case "dropped": options.push({ ...level, name: null }); break;
+        case "withdraw": level.options = level.options.filter((item: Json) => item.value !== params.value); break;
+        case "drift": level.currentValue = "other"; break;
+        case "target": level.currentValue = params.value; break;
+        case "reorder": level.currentValue = params.value; level.options.reverse(); break;
+      }
+      for (let i = 0; i < (scenario.configBeforeSet === "burst" ? 12 : 1); i++) {
+        update(params.sessionId, { sessionUpdate: "config_option_update", configOptions: options });
+      }
+      if (scenario.configBeforeSet === "error") throw new Error("setter not acknowledged");
+    }
     if (scenario.staleUsage) update(params.sessionId, { sessionUpdate: "usage_update", size: 200000, used: 42 });
     if (scenario.model && params.configId === (scenario.model.id ?? "agy-model")) {
       if (scenario.model.confirm !== false) state.model = params.value;
       if (scenario.levelsByModel?.[params.value]) state.thoughtOptions = scenario.levelsByModel[params.value]!;
       if (scenario.modelOfferAfterModelSet) state.modelOptions = scenario.modelOfferAfterModelSet;
-    } else if (scenario.thought && (params.configId === (scenario.thought.id ?? "agy-thinking") || params.configId === "agy-thinking-2")) {
+      if (scenario.announce?.phase === "model") {
+        if (!state.thoughtOptions.includes(state.thought ?? "")) state.thought = state.thoughtOptions[0];
+        return announce(params.sessionId, scenario.announce.fault);
+      }
+    } else if (scenario.thought && (params.configId === thoughtId() || params.configId === "agy-thinking-2")) {
       if (scenario.thought.confirm !== false) state.thought = params.value;
       if (scenario.setThoughtMovesModel) state.model = scenario.setThoughtMovesModel;
       if (scenario.thoughtOfferAfterThoughtSet) state.thoughtOptions = scenario.thoughtOfferAfterThoughtSet;
@@ -165,8 +266,10 @@ async function handle(method: string, params: Json): Promise<Json> {
     return { configOptions: configOptions() };
   }
   if (method === "session/prompt") {
+    if (configSuffix) { process.stdout.write(configSuffix); configSuffix = ""; }
     const text = (params.prompt as Json[]).filter((block) => block.type === "text").map((block) => block.text).join("\n");
-    log({ event: "prompt-config", model: state.model, thought: state.thought ?? null });
+    const activeThought = thoughtId() === undefined ? undefined : state.thought;
+    log({ event: "prompt-config", model: state.model, thought: activeThought ?? null });
     if (scenario.persist) {
       const meta = JSON.parse(readFileSync(path.resolve(scenario.persist, "../../session.json"), "utf8"));
       if (meta.status !== "dirty" || meta.agySessionId !== params.sessionId) throw new Error("not dirty before dispatch");
@@ -328,6 +431,8 @@ async function handle(method: string, params: Json): Promise<Json> {
       });
     }
     if (scenario.thoughtChunk && scenario.promptMode !== "silent-honor-cancel") update(params.sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `thinking at ${state.thought ?? "none"}` } });
+    if (scenario.promptConfig) update(params.sessionId, { sessionUpdate: "config_option_update",
+      configOptions: scenario.promptConfig === "echo" ? configOptions() : scenario.promptConfig });
     if (scenario.driftDuringPrompt && scenario.thought) {
       if (scenario.driftDuringPrompt === "withdraw-thought-offer") state.thoughtOptions = state.thoughtOptions.filter((value) => value !== state.thought);
       else state.thought = scenario.thought.options.find((value) => value !== state.thought) ?? state.thought;
@@ -339,7 +444,7 @@ async function handle(method: string, params: Json): Promise<Json> {
         log({ event: "cancel-ready", params: { sessionId: params.sessionId } });
       });
     }
-    update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `agy[${state.model}|${state.thought ?? "none"}] ` } });
+    update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `agy[${state.model}|${activeThought ?? "none"}] ` } });
     update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `echo: ${text}` } });
     return { stopReason: "end_turn" };
   }
@@ -374,6 +479,22 @@ process.stdin.on("data", (chunk: string) => {
     const receivedAt = Date.now();
     void handle(message.method, message.params ?? {}).then(
       (result) => {
+        const after = scenario.configAfterReply;
+        if (((after === "set" || after === "split") && message.method === "session/set_config_option") ||
+            (after === "start" && ["session/new", "session/resume"].includes(message.method)) ||
+            (after === "stop" && message.method === "session/prompt" && prompts === 1)) {
+          const response = { jsonrpc: "2.0", id: message.id, result };
+          const options = configOptions();
+          options.find(item => item.category === "thought_level").currentValue = "high";
+          const notice = JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+            sessionId: result.sessionId ?? message.params.sessionId, update: { sessionUpdate: "config_option_update", configOptions: options }
+          } }) + "\n";
+          // Order the first byte after the authoritative reply. For split, hold the
+          // rest until the prompt arrives; no scheduler delay stands in for a fence.
+          configSuffix = after === "split" ? notice.slice(1) : "";
+          process.stdout.write(`${JSON.stringify(response)}\n${after === "split" ? notice[0] : notice}`);
+          return;
+        }
         if (scenario.crashAt === "partial-eof" && message.method === "session/new") {
           const response = { jsonrpc: "2.0", id: message.id, result };
           const stale = { jsonrpc: "2.0", method: "session/update", params: { sessionId: result.sessionId,

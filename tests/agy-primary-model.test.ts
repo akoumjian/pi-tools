@@ -724,10 +724,147 @@ test("an abort or refusal ends within the cancellation grace even when agy is si
   } finally { await rm(directRoot, { recursive: true, force: true }); }
 });
 
+test("consecutive same-session config notices stay paired with their SDK validation before each setter reply", async () => {
+  // Foreign frames between these would hide one-message read-ahead (HWM 1).
+  const h = await harness({ ...DEFAULT_SCENARIO, configBeforeSet: "burst" });
+  try {
+    await h.session.setModel(h.agy(HYDROGEN.id));
+    h.session.setThinkingLevel("low");
+    await h.session.prompt("burst");
+    const reply = h.lastAssistant();
+    assert.equal(reply.stopReason, "stop", reply.errorMessage);
+    assert.equal(textOf(reply), `agy[${HYDROGEN.id}|thought-low] echo: burst`);
+    const methods = methodsOf(await h.log());
+    assert.equal(methods.filter(method => method === "session/set_config_option").length, 2);
+    assert.equal(methods.filter(method => method === "session/prompt").length, 1);
+  } finally { await h.close(); }
+});
+
+test("the same reordered offers are strict while idle but allowed with an exact in-prompt selection", async () => {
+  const model = { current: HYDROGEN.id, options: [HYDROGEN.id] };
+  const thought = { current: "thought-high", options: ["thought-low", "thought-high"] };
+  const options = [model, { ...thought, current: "thought-low" }].map((selector, i) => ({ id: i ? "agy-thinking" : "agy-model", type: "select",
+    name: i ? "Thinking" : "Model", category: i ? "thought_level" : "model", currentValue: selector.current,
+    options: [...selector.options].reverse().map(value => ({ name: value, value })) }));
+  for (const idle of [true, false]) {
+    const h = await harness({ model, thought, ...(idle ? { configBeforeSet: "reorder" } : { promptConfig: options }) });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt("processing phase");
+      const reply = h.lastAssistant();
+      assert.equal(reply.stopReason, idle ? "error" : "stop", reply.errorMessage);
+      assert.equal(methodsOf(await h.log()).includes("session/prompt"), !idle);
+    } finally { await h.close(); }
+  }
+});
+
+test("only a verified setter reply can supersede a consistent earlier configuration snapshot", async () => {
+  for (const configBeforeSet of [true, "target", "missing", "change-id", "duplicate", "dropped", "withdraw", "drift", "error", "unconfirmed"] as const) {
+    const h = await harness({ ...DEFAULT_SCENARIO, model: { current: HYDROGEN.id, options: [HYDROGEN.id] },
+      thought: { current: "high", options: ["high", "thought-low", "other"], confirm: configBeforeSet !== "unconfirmed" },
+      configBeforeSet: configBeforeSet === "unconfirmed" ? true : configBeforeSet });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt("ordered update");
+      const log = await h.log();
+      const reply = h.lastAssistant();
+      const accepted = configBeforeSet === true || configBeforeSet === "target";
+      assert.equal(methodsOf(log).filter(method => method === "session/set_config_option").length, 1);
+      assert.equal(methodsOf(log).filter(method => method === "session/prompt").length, accepted ? 1 : 0, String(configBeforeSet));
+      assert.equal(reply.stopReason, accepted ? "stop" : "error", reply.errorMessage);
+      if (accepted) assert.equal(textOf(reply), `agy[${HYDROGEN.id}|thought-low] echo: ordered update`);
+      else if (configBeforeSet === "unconfirmed") assert.match(reply.errorMessage ?? "", /did not confirm/);
+      else if (configBeforeSet !== "error") assert.match(reply.errorMessage ?? "", /unexpected agy selector update/);
+      assert.equal(h.altCalls.length, 0);
+    } finally { await h.close(); }
+  }
+});
+
+test("unchanged config echo: SDK notification validation can drop selectors accepted in raw setter responses", async () => {
+  for (const omitOptionNames of [false, true]) {
+    const h = await harness({ ...DEFAULT_SCENARIO, omitOptionNames, promptConfig: "echo",
+      promptMode: omitOptionNames ? "silent-honor-cancel" : "normal" });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt("echo unchanged config");
+      const log = await h.log();
+      assert.equal(methodsOf(log).filter(method => method === "session/set_config_option").length, 2);
+      const dispatched = log.find(entry => entry.event === "prompt-config");
+      assert.equal(dispatched?.model, HYDROGEN.id);
+      assert.equal(dispatched?.thought, "thought-low");
+      assert.equal(h.altCalls.length, 0);
+      const reply = h.lastAssistant();
+      if (omitOptionNames) {
+        assert.equal(reply.stopReason, "error");
+        assert.match(reply.errorMessage ?? "", /model=missing; thought_level=missing; channel=new; config-seen-during-confirm=no/);
+        await assertPoisonedAndReaped(h, "echo without option names", "cancelled");
+      } else assert.equal(reply.stopReason, "stop", reply.errorMessage);
+    } finally { await h.close(); }
+  }
+});
+
+test("config refusals distinguish missing, ambiguous, unconfirmed and withdrawn selectors without native strings", async () => {
+  const untrusted = "untrusted-".repeat(100);
+  const model = { id: "agy-model", category: "model", name: untrusted, type: "select", currentValue: HYDROGEN.id,
+    options: [HYDROGEN.id, untrusted].map(value => ({ name: value, value })) };
+  const thought = { id: "agy-thinking", category: "thought_level", name: untrusted, type: "select", currentValue: "thought-low",
+    options: [{ name: untrusted, value: "thought-low" }] };
+  for (const [promptConfig, status] of [
+    [[model], "model=match; thought_level=missing"],
+    [[], "model=missing; thought_level=missing"],
+    [[model, { ...thought, category: undefined }], "model=match; thought_level=prior-id-uncategorized"],
+    [[model, thought, { ...thought, id: untrusted }], "model=match; thought_level=multiple"],
+    [[{ ...model, currentValue: untrusted }, thought], "model=current-mismatch; thought_level=match"],
+    [[{ ...model, options: model.options.slice(1) }, thought], "model=not-offered; thought_level=match"],
+    [[{ ...model, options: model.options.slice(1), currentValue: untrusted }], "model=current-mismatch+not-offered; thought_level=missing"]
+  ] as const) {
+    const h = await harness({ ...DEFAULT_SCENARIO, promptConfig, promptMode: "silent-honor-cancel" });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt(untrusted);
+      assert.equal(h.lastAssistant().errorMessage,
+        `agy primary refused: agy changed the confirmed model or thought level during the turn. ${status}; channel=new; config-seen-during-confirm=no.`);
+      await assertPoisonedAndReaped(h, status, "cancelled");
+    } finally { await h.close(); }
+  }
+  // Even with an intact, matching pair, do not let a malformed extra selector
+  // disappear through SDK validation or accept two options sharing one ID.
+  for (const extra of [{ ...thought, name: null }, { ...thought, category: "mode" }]) {
+    const h = await harness({ ...DEFAULT_SCENARIO, promptConfig: [model, thought, extra], promptMode: "silent-honor-cancel" });
+    try {
+      await h.session.setModel(h.agy(HYDROGEN.id));
+      h.session.setThinkingLevel("low");
+      await h.session.prompt("ambiguous update");
+      assert.match(h.lastAssistant().errorMessage ?? "", /invalid agy configuration notification/);
+      await assertPoisonedAndReaped(h, "ambiguous config", "cancelled");
+    } finally { await h.close(); }
+  }
+  const plain = await harness({ ...DEFAULT_SCENARIO, thought: null, promptMode: "silent-honor-cancel",
+    promptConfig: [thought, { ...model, currentValue: PLAIN.id, options: [{ name: untrusted, value: PLAIN.id }] }] });
+  try {
+    await plain.session.setModel(plain.agy(PLAIN.id));
+    await plain.session.prompt("no thought selector expected");
+    assert.match(plain.lastAssistant().errorMessage ?? "", /model=match; thought_level=unexpected/);
+    await assertPoisonedAndReaped(plain, "unexpected thought selector", "cancelled");
+  } finally { await plain.close(); }
+  const h = await harness({ ...DEFAULT_SCENARIO, promptConfig: [thought, model] });
+  try {
+    await h.session.setModel(h.agy(HYDROGEN.id));
+    h.session.setThinkingLevel("low");
+    await h.session.prompt("full matching update");
+    assert.equal(h.lastAssistant().stopReason, "stop");
+    assert.equal(h.altCalls.length, 0);
+  } finally { await h.close(); }
+});
+
 test("mid-turn drift, agy-native tool calls and declared Pi tools are refused, and a disturbed agy session is not reused", async () => {
   for (const [name, scenario, error] of [
-    ["mid-turn thought drift", { ...DEFAULT_SCENARIO, driftDuringPrompt: true }, /changed the confirmed model or thought level during the turn/],
-    ["mid-turn withdrawal of the offered thought level", { ...DEFAULT_SCENARIO, driftDuringPrompt: "withdraw-thought-offer" }, /changed the confirmed model or thought level during the turn/],
+    ["mid-turn thought drift", { ...DEFAULT_SCENARIO, driftDuringPrompt: true }, /model=match; thought_level=current-mismatch; channel=new; config-seen-during-confirm=no/],
+    ["mid-turn withdrawal of the offered thought level", { ...DEFAULT_SCENARIO, driftDuringPrompt: "withdraw-thought-offer" }, /model=match; thought_level=not-offered; channel=new; config-seen-during-confirm=no/],
     ["agy-native tool call", { ...DEFAULT_SCENARIO, nativeToolCall: true }, /agy reported a tool call/]
   ] as const) {
     for (const promptMode of ["silent-honor-cancel", "normal"] as const) {
@@ -1336,9 +1473,37 @@ test("ACP catalog discovery uses per-model levels without inference and caches o
     assert.equal(readCatalog(cache, "first"), undefined);
     await writeFile(cache, JSON.stringify({ ...saved, models: [{ id: "gemini-4-neon", levels: ["invented"] }] }));
     assert.equal(readCatalog(cache, "first"), undefined);
+    const announced = { ...scenario, announce: { phase: "model" } };
+    launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify(announced);
+    const refreshed = await discoverAgyCatalog(launch);
+    assert.deepEqual(refreshed, models, "a model can change the thought menu and default before acknowledging the setter");
+    const selected = await harness(announced, { combinations: refreshed });
+    try {
+      await selected.session.setModel(selected.agy(ids[1]!));
+      selected.session.setThinkingLevel("high");
+      await selected.session.prompt("verified neon");
+      assert.equal(textOf(selected.lastAssistant()), `agy[${ids[1]}|high] echo: verified neon`);
+    } finally { await selected.close(); }
+    const transitions = [
+      { plainModels: [ids[1]] }, { plainModels: [ids[0]] }, { plainModels: [], thoughtIds: { [ids[1]!]: "neon-thought" } },
+      { plainModels: [], announce: { phase: "model", fault: "extensions" } },
+      { plainModels: [], announce: { phase: "model", fault: "item-extension" } }
+    ];
+    for (const variant of transitions) {
+      launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify({ ...announced, ...variant });
+      assert.deepEqual(await discoverAgyCatalog(launch), ids.map((id, i) =>
+        geminiCombination(id, variant.plainModels.some(plain => plain === id) ? [] : levels[i]!)));
+    }
+    const faults = ["missing", "invalid", "dropped", "duplicate", "withdraw-model", "other-model", "contradict", "conflict", "rejected", "absent",
+      "two-step", "veto-then-valid", "option-name", "item-name", "group-name", "group-loss", "group-change", "group-flat", "group-toggle",
+      "extra-choice", "reply-id", "reply-order", "reply-category", "reply-values"];
+    for (const fault of faults) {
+      launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify({ ...scenario, announce: { phase: "model", fault } });
+      await assert.rejects(discoverAgyCatalog(launch), /unexpected agy selector update|configuration not acknowledged/, fault);
+    }
     launch.env.PRIMARY_FAKE_AGY_SCENARIO = JSON.stringify({ ...scenario, model: { ...scenario.model, confirm: false } });
     await assert.rejects(discoverAgyCatalog(launch), /unconfirmed discovery/);
-    assert.equal(cleaned, 2);
+    assert.equal(cleaned, 3 + transitions.length + faults.length);
     assert.doesNotMatch(await readFile(log, "utf8"), /session\/prompt|prompt-config/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

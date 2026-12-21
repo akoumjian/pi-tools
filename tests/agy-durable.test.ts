@@ -10,7 +10,7 @@ import { createAgentSession, defineTool, DefaultResourceLoader, ModelRuntime, Se
 import { registerAgyPrimaryModel, geminiCombination, AgyPrimaryRuntime } from "../extensions/acp-agent/primary-model.js";
 import { registerLocalAgyPrimary } from "../extensions/acp-agent/primary-local.js";
 import { AGY_COMPACTION_ENTRY, NativeCompactions } from "../extensions/acp-agent/primary-compaction.js";
-import { ResumeChannel } from "../extensions/acp-agent/primary-resume.js";
+import { PrimaryChannel } from "../extensions/acp-agent/primary-resume.js";
 import { HostAgySession, hashProjection, type HostEnrollment } from "../extensions/acp-agent/primary-session.js";
 import { createWorkerSession } from "../extensions/worker/session.js";
 import { checkWorkerAgyMount } from "../extensions/worker/agy-primary-settings.js";
@@ -56,7 +56,11 @@ function setup(t: {after(callback: () => void): void}, paging?: { durable: boole
   }
   const effects: string[] = [];
   const beforeAppend: string[] = [];
-  async function open(resume?: string, system = "Synthetic stable system", active = host, target = file) {
+  let launches = 0;
+  async function open(mode?: string | { phase: "resume" | "model"; fault: string }, system = "Synthetic stable system", active = host, target = file) {
+    const resume = typeof mode === "string" ? mode : undefined;
+    const announce = typeof mode === "object" ? mode : undefined;
+    const plain = resume === "plain-fence" || announce?.fault === "remove" || announce?.fault === "must-be-plain";
     let verify = 0;
     const tools = paging ? ["page_source", "read_many"] : onTool || ["result", "effect"].includes(resume ?? "") ? ["read_many"] : [];
     const mirror = existsSync(target) ? SessionManager.open(target) : manager;
@@ -97,15 +101,29 @@ function setup(t: {after(callback: () => void): void}, paging?: { durable: boole
             if (resume === "changed" && effects.length) throw new Error("synthetic enrollment changed");
           },
           takeHandoff: () => resume === "approved-branch" || resume === "startup" ? async () => true : resume === "declined" ? async () => false : undefined,
-          combinations: [geminiCombination(model, ["low", "high"])], projectSystemPrompt: true,
+          combinations: [geminiCombination(model, plain ? [] : ["low", "high"])], projectSystemPrompt: true,
           acquireSession: durable ? () => HostAgySession.acquire(active, mirror) : undefined,
           launch(_id, bridge, _projection, lease) {
+            launches++;
             assert.equal(!!lease, durable);
             if (resume === "startup") throw new Error("temporary process error");
             return { command: process.execPath, args: [fake], cwd: root, sessionCwd: "/workspace", env: {
-              PRIMARY_FAKE_AGY_SCENARIO: JSON.stringify({ model: { current: model, options: [model] },
-                thought: { current: resume === "partial-eof" ? "low" : "high", options: resume?.startsWith("unoffered") ? ["high"] : ["low", "high"] },
+              PRIMARY_FAKE_AGY_SCENARIO: JSON.stringify({
+                model: announce?.phase === "model" ? { current: "gemini-other", options: ["gemini-other", model, "gemini-third"] } : { current: model, options: [model] },
+                thought: announce?.phase === "model" ? { current: "medium", options: ["medium"] } : {
+                  current: resume === "partial-eof" || resume === "config-after-start" || announce?.fault === "after" ? "low" : "high",
+                  options: resume?.startsWith("unoffered") ? ["high"] : ["low", "high"] },
+                levelsByModel: announce?.phase === "model" ? { [model]: ["high", "low"] } : undefined,
                 persist: lease && path.join(lease.cli, "memory"), resume,
+                plainModels: announce?.fault === "add" ? ["gemini-other"] :
+                  resume === "plain-fence" || announce?.fault === "remove" || announce?.fault === "must-think" ? [model] : [],
+                thoughtIds: announce?.fault === "rename" ? { [model]: "thinking-for-this-model" } : {},
+                configBeforeSet: resume === "plain-fence" ? "appear" : resume === "config-dropped" ? "dropped" :
+                  resume === "config-before-set" || resume === "config-both",
+                announce,
+                configAfterReply: announce?.fault === "after" ? (announce.phase === "model" ? "set" : "start")
+                  : resume?.startsWith("config-after-") ? resume.slice("config-after-".length) : undefined,
+                driftDuringPrompt: resume === "config-drift" || resume === "config-both",
                 compaction: resume === "compaction", usage: resume === "shrink" ? [{ size: 100000, used: 80000 }, { size: 100000, used: 1 }] : undefined,
                 crashAt: resume === "unoffered-crash" ? "shutdown" : resume,
                 lateChunk: ["same-write", "immediate", "delayed"].includes(resume ?? "") ? resume : undefined,
@@ -118,10 +136,10 @@ function setup(t: {after(callback: () => void): void}, paging?: { durable: boole
     });
     await loader.reload();
     const { session } = await createAgentSession({ cwd: root, agentDir: root, sessionManager: mirror, modelRuntime: models,
-      settingsManager: settings, resourceLoader: loader, tools, thinkingLevel: "low" });
+      settingsManager: settings, resourceLoader: loader, tools, thinkingLevel: plain ? "off" : "low" });
     await session.bindExtensions({ mode: "json", uiContext: { notify() {} } as unknown as ExtensionUIContext });
     await session.setModel(models.getModel("agy", model)!);
-    session.setThinkingLevel("low");
+    session.setThinkingLevel(plain ? "off" : "low");
     return { mirror, session, models,
       async prompt(text: string) {
         await session.prompt(text);
@@ -132,7 +150,7 @@ function setup(t: {after(callback: () => void): void}, paging?: { durable: boole
       async close() { try { await runtime.dispose(); } finally { session.dispose(); } }
     };
   }
-  return { root, manager, host, dir, meta, enroll, open, events, effects, beforeAppend };
+  return { root, manager, host, dir, meta, enroll, open, events, effects, beforeAppend, get launches() { return launches; } };
 }
 
 for (const durable of [true, false]) {
@@ -438,6 +456,143 @@ test("native ACP restart ignores handoff bound, remembers state and sends only t
   assert.equal(methods.filter(m => m === "session/new").length, 1);
   assert.equal(methods.filter(m => m === "session/resume").length, 1);
   assert.deepEqual(f.events().filter(e => e.method === "session/prompt")[1]!.params.prompt, [{ type: "text", text: "recall" }]);
+});
+
+for (const [phase, resumed] of [["resume", true], ["model", false], ["model", true]] as const) {
+  test(`ordered ${phase} announcement on ${resumed ? "resumed" : "new"} channel requires its matching reply`, async t => {
+    const specific = phase === "model" ? ["withdraw-thought", "other-model", "must-be-plain", "must-think"] : ["replay"];
+    const positives = ["valid", "foreign", "extensions", "item-extension"];
+    if (phase === "model") positives.push("add", "remove", "rename");
+    for (const fault of [...positives, "missing", "invalid", "duplicate", "dropped", "withdraw-model",
+      "conflict", "contradict", "absent", "rejected", "after", "two-step", "veto-then-valid", "option-name", "item-name",
+      "group-name", "group-loss", "group-change", "group-flat", "group-toggle", "extra-choice", "reply-id", "reply-order",
+      "reply-category", "reply-values", ...specific]) {
+      const f = setup(t);
+      if (resumed) {
+        const seed = await f.open();
+        try { assert.equal((await seed.prompt("seed")).stopReason, "stop"); }
+        finally { await seed.close(); }
+      }
+      const active = await f.open({ phase, fault });
+      const accepted = positives.includes(fault);
+      const thought = fault === "remove" ? null : "low";
+      try {
+        const reply = await active.prompt("check");
+        assert.equal(reply.stopReason, accepted ? "stop" : "error", `${fault}: ${reply.errorMessage}`);
+        if (accepted) assert.ok(reply.content.some(block => block.type === "text" && block.text === `agy[${model}|${thought ?? "none"}] echo: check`), fault);
+        if (fault === "must-be-plain") assert.match(reply.errorMessage ?? "", /advertises a thought level/);
+        if (fault === "must-think") assert.match(reply.errorMessage ?? "", /exposed 0 thought-level selectors/);
+        if (fault === "after") assert.match(reply.errorMessage ?? "", /thought_level=current-mismatch/);
+        if (fault === "replay") assert.match(reply.errorMessage ?? "", /Unexpected agy replay/);
+      } finally { await active.close(); }
+      const events = f.events();
+      const dispatched = accepted || fault === "after";
+      assert.equal(events.filter(e => e.method === "session/resume").length, Number(resumed), fault);
+      assert.equal(events.filter(e => e.method === "session/prompt").length, Number(resumed) + Number(dispatched), fault);
+      assert.equal(f.launches, resumed ? 2 : 1, fault);
+      const meta = JSON.parse(readFileSync(f.meta, "utf8"));
+      assert.equal(meta.status === "dirty", fault === "after", fault);
+      if (accepted) {
+        assert.equal(meta.status, "clean");
+        assert.ok(Number.isSafeInteger(meta.detachedAt));
+        assert.equal(meta.thought, thought);
+      }
+    }
+  });
+}
+
+test("an unchanged-model fence cannot acquire a thought selector", async t => {
+  const f = setup(t);
+  const a = await f.open("plain-fence");
+  try {
+    assert.equal((await a.prompt("seed")).stopReason, "stop");
+    assert.match((await a.prompt("no dispatch")).errorMessage ?? "", /unexpected agy selector update/);
+    assert.equal(f.events().filter(e => e.method === "session/prompt").length, 1);
+  } finally { await a.close(); }
+});
+
+// Same snapshots, different response order. The timing bit can be yes for
+// genuine drift if an earlier setter notification was also seen.
+for (const channel of ["new", "resumed"]) for (const scenario of [
+  "config-before-set", "config-after-set", "config-after-start", "config-after-split", "config-drift", "config-both"
+]) {
+  test(`durable selector update: ${channel} ${scenario}`, async t => {
+    const f = setup(t);
+    const resumed = channel === "resumed";
+    if (resumed) {
+      const seed = await f.open();
+      try { assert.equal((await seed.prompt("seed")).stopReason, "stop"); }
+      finally { await seed.close(); }
+    }
+    const active = await f.open(scenario);
+    const accepted = scenario === "config-before-set";
+    try {
+      const reply = await active.prompt("observe selectors");
+      assert.equal(reply.stopReason, accepted ? "stop" : "error", reply.errorMessage);
+      if (!accepted) {
+        const seen = scenario === "config-both" ? "yes" : "no";
+        assert.ok(reply.errorMessage?.endsWith(
+          `model=match; thought_level=current-mismatch; channel=${channel}; config-seen-during-confirm=${seen}.`), reply.errorMessage);
+      }
+    } finally { await active.close(); }
+    const before = readFileSync(f.meta, "utf8");
+    const marker = JSON.parse(before);
+    assert.equal(marker.status, accepted ? "clean" : "dirty");
+    if (accepted) assert.ok(Number.isSafeInteger(marker.detachedAt));
+    else {
+      assert.equal(marker.detachedAt, undefined);
+      const reopened = await f.open();
+      try { assert.match((await reopened.prompt("new input")).errorMessage ?? "", /interrupted before Pi/); }
+      finally { await reopened.close(); }
+      assert.equal(readFileSync(f.meta, "utf8"), before);
+    }
+    const expected = resumed ? 2 : 1;
+    assert.equal(f.launches, expected, "no launch on dirty reopen");
+    const events = f.events();
+    assert.equal(events.filter(e => e.event === "spawn").length, expected);
+    assert.equal(events.filter(e => e.method === "session/resume").length, resumed ? 1 : 0);
+    assert.equal(events.filter(e => e.method === "session/set_config_option").length, scenario === "config-after-start" ? expected - 1 : expected);
+    assert.equal(events.filter(e => e.method === "session/prompt").length, expected, "no replay");
+  });
+}
+
+for (const resumed of [false, true]) {
+  test(`a dropped duplicate before a setter reply blocks the ${resumed ? "resumed" : "new"} prompt`, async t => {
+    const f = setup(t);
+    if (resumed) {
+      const seed = await f.open();
+      try { assert.equal((await seed.prompt("seed")).stopReason, "stop"); }
+      finally { await seed.close(); }
+    }
+    const active = await f.open("config-dropped");
+    try { assert.match((await active.prompt("refuse before dispatch")).errorMessage ?? "", /unexpected agy selector update.*start a separate Pi session/); }
+    finally { await active.close(); }
+    assert.equal(f.events().filter(e => e.method === "session/prompt").length, resumed ? 1 : 0);
+    assert.notEqual(JSON.parse(readFileSync(f.meta, "utf8")).status, "dirty");
+  });
+
+  test(`a post-stop selector change survives an unchanged ${resumed ? "resumed" : "new"} channel fence`, async t => {
+    const f = setup(t);
+    if (resumed) {
+      const seed = await f.open();
+      try { assert.equal((await seed.prompt("seed")).stopReason, "stop"); }
+      finally { await seed.close(); }
+    }
+    const active = await f.open("config-after-stop");
+    try {
+      assert.equal((await active.prompt("first")).stopReason, "stop");
+      assert.match((await active.prompt("must not dispatch")).errorMessage ?? "", /unexpected agy selector update/);
+    } finally { await active.close(); }
+    assert.equal(f.events().filter(e => e.method === "session/prompt").length, resumed ? 2 : 1);
+  });
+}
+
+test("a worker with a latched config fault needs a new worker", async t => {
+  const f = setup(t, undefined, true);
+  const active = await f.open("config-dropped");
+  try { assert.match((await active.prompt("no dispatch")).errorMessage ?? "", /no prompt sent.*start a new worker/); }
+  finally { await active.close(); }
+  assert.equal(f.events().some(e => e.method === "session/prompt"), false);
 });
 
 for (const kind of ["missing", "unsupported", "system", "branch", "approved-branch", "replay", "denied"]) {
@@ -826,7 +981,7 @@ test("tree before first dispatch: only a post-admission question on the selected
 });
 
 test("an invalid channel refuses synchronously before a request can be marked sent", () => {
-  const channel = new ResumeChannel("test");
+  const channel = new PrimaryChannel("test");
   assert.throws(() => channel.checkReady(), /no prompt sent/);
   assert.throws(() => channel.prompt([{ type: "text", text: "unused" }]), /no prompt sent/);
 });
